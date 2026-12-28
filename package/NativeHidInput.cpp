@@ -10,11 +10,16 @@
 #include "OriginalHidDeviceABI.h"
 #endif
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOCatalogue.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/IODeviceTreeSupport.h>
@@ -88,7 +93,7 @@ static const unsigned char sensorDescriptor[]={
     0x0a,0x7f,0x04,0x0a,0x80,0x04,0x0a,0x81,0x04,
     0x16,0xb0,0xb9,0x26,0x50,0x46,0x55,0x0e,0x75,0x10,0x95,0x03,0x81,0x02,0xc0,
     0x05,0x20,0x09,0x8a,0xa1,0x01,0x85,0x06,
-    0x06,0x0c,0xff,0x19,0x64,0x29,0x6a,0x15,0x00,0x25,0x01,
+    0x06,0x0c,0xff,0x55,0x00,0x19,0x64,0x29,0x6a,0x15,0x00,0x25,0x01,
     0x75,0x01,0x95,0x07,0x81,0x02,
     0x75,0x01,0x95,0x01,0x81,0x03,0xc0
 };
@@ -292,6 +297,7 @@ class NativeHidInput : public IOHIDDevice {
     bool touchRetry=false;
     bool driverLogged=false;
     bool eventDriverFound=false;
+    IOService *cachedDriver=nullptr;
     IOReturn submitReport(IOMemoryDescriptor *report) {
 #if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
         return handleReport(report,kIOHIDReportTypeInput,0);
@@ -429,7 +435,12 @@ class NativeHidInput : public IOHIDDevice {
     static IOReturn sensorAction(OSObject *owner,void *arg,void *,void *,void *) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);
         const SensorSample *s=static_cast<const SensorSample *>(arg);
-        if(!self || !s || !self->hasEventDriverCached())return kIOReturnSuccess;
+        if(!self || !s)return kIOReturnBadArgument;
+        if(!self->hasEventDriverCached()) {
+            static uint32_t sDropLogs=0;
+            if(sDropLogs<8u){++sDropLogs;sm8845_usbcon_printf("[hid-sns] drop sample: no IOHIDEventDriver\r\n");}
+            return kIOReturnNotReady;
+        }
         // Report 4: 3D Accelerometer (milli-g, little-endian int16 x3)
         unsigned char accelRep[7]={
             4,
@@ -492,11 +503,21 @@ class NativeHidInput : public IOHIDDevice {
     }
     int32_t lastTiltOrient=-1;
     int32_t lastCmOrient=-1;
+    void dropCachedDriver() {
+        OSSafeReleaseNULL(cachedDriver);
+        eventDriverFound=false;
+    }
     bool hasEventDriverCached() {
-        if(!eventDriverFound) {
-            IORegistryEntry *driver=eventDriver(this,4);
+        if(cachedDriver && cachedDriver->isInactive()) {
+            dropCachedDriver();
+            lastTiltOrient=lastCmOrient=-1;
+        }
+        if(!cachedDriver) {
+            IOService *driver=eventDriver(this,4);
+            cachedDriver=driver;
             eventDriverFound=driver!=nullptr;
             if(driver) {
+                lastTiltOrient=lastCmOrient=-1;
                 if(!driverLogged && (sensorOnly || powerKeyOnly)) {
                     driverLogged=true;
                     const OSMetaClass *meta=driver->getMetaClass();
@@ -517,19 +538,67 @@ class NativeHidInput : public IOHIDDevice {
         }
         return eventDriverFound;
     }
-    static bool hasEventDriver(IORegistryEntry *parent,unsigned depth) {return eventDriver(parent,depth)!=nullptr;}
-    // The IOHIDEventDriver below this device, if one has attached.
-    static IORegistryEntry *eventDriver(IORegistryEntry *parent,unsigned depth) {
+    static bool hasEventDriver(IORegistryEntry *parent,unsigned depth) {
+        IOService *driver=eventDriver(parent,depth);
+        const bool found=driver!=nullptr;
+        OSSafeReleaseNULL(driver);
+        return found;
+    }
+    // The IOHIDEventDriver below this device, if one has attached. Returned retained.
+    static IOService *eventDriver(IORegistryEntry *parent,unsigned depth) {
         if(!depth)return nullptr;
         OSIterator *it=parent->getChildIterator(gIOServicePlane);if(!it)return nullptr;
-        IORegistryEntry *found=nullptr;
+        IOService *found=nullptr;
         while(OSObject *child=it->getNextObject()) {
             IORegistryEntry *entry=OSDynamicCast(IORegistryEntry,child);
             if(!entry)continue;
-            found=entry->metaCast("IOHIDEventDriver")?entry:eventDriver(entry,depth-1);
+            if(entry->metaCast("IOHIDEventDriver")) {
+                IOService *svc=OSDynamicCast(IOService,entry);
+                if(svc && !svc->isInactive()) {
+                    svc->retain();
+                    found=svc;
+                    break;
+                }
+            }
+            found=eventDriver(entry,depth-1);
             if(found)break;
         }
         it->release();return found;
+    }
+    static bool addEventDriverPersonality(uint32_t vendor,uint32_t product,bool *once) {
+        if(*once)return true;
+        OSDictionary *personality=OSDictionary::withCapacity(8);
+        OSDictionary *match=OSDictionary::withCapacity(2);
+        OSNumber *vid=OSNumber::withNumber(vendor,32);
+        OSNumber *pid=OSNumber::withNumber(product,32);
+        OSNumber *score=OSNumber::withNumber(50000,32);
+        OSString *providerClass=OSString::withCString("IOHIDInterface");
+        OSString *bundle=OSString::withCString("com.apple.iokit.IOHIDFamily");
+        OSString *ioClass=OSString::withCString("IOHIDEventDriver");
+        OSString *category=OSString::withCString(kIODefaultMatchCategoryKey);
+        bool ok=personality && match && vid && pid && score && providerClass && bundle && ioClass && category &&
+            personality->setObject(kIOProviderClassKey,providerClass) &&
+            personality->setObject(kCFBundleIdentifierKey,bundle) &&
+            personality->setObject(kIOClassKey,ioClass) &&
+            personality->setObject(kIOMatchCategoryKey,category) &&
+            personality->setObject(kIOProbeScoreKey,score) &&
+            match->setObject("VendorID",vid) && match->setObject("ProductID",pid) &&
+            personality->setObject(kIOPropertyMatchKey,match);
+        const OSObject *objects[1]={personality};
+        OSArray *array=ok?OSArray::withObjects(objects,1):nullptr;
+        ok=array && gIOCatalogue && gIOCatalogue->addDrivers(array,false);
+        OSSafeReleaseNULL(array);
+        OSSafeReleaseNULL(category);
+        OSSafeReleaseNULL(ioClass);
+        OSSafeReleaseNULL(bundle);
+        OSSafeReleaseNULL(providerClass);
+        OSSafeReleaseNULL(score);
+        OSSafeReleaseNULL(pid);
+        OSSafeReleaseNULL(vid);
+        OSSafeReleaseNULL(match);
+        OSSafeReleaseNULL(personality);
+        if(ok)*once=true;
+        return ok;
     }
     static void tick(OSObject *owner,IOTimerEventSource *source) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return;
@@ -651,7 +720,11 @@ public:
             if(!setProperty("Built-In",true) ||
                !setProperty("PrimaryUsagePage",(unsigned long long)0x0c,32) ||
                !setProperty("PrimaryUsage",(unsigned long long)0x01,32) ||
-               !setProperty("IOProbeScore",(unsigned long long)50000,32)) return false;
+               !setProperty("IOProbeScore",(unsigned long long)50000,32) ||
+               !setProperty("VendorID",(unsigned long long)0x22d9,32) ||
+               !setProperty("ProductID",(unsigned long long)0x2515,32)) return false;
+            static bool powerPersonalityAdded=false;
+            if(!addEventDriverPersonality(0x22d9,0x2515,&powerPersonalityAdded))return false;
             if(!IOHIDDevice::start(provider))return false;
             timer=IOTimerEventSource::timerEventSource(this,tick);
             if(timer && inputLoop->addEventSource(timer)==kIOReturnSuccess) {
@@ -670,6 +743,10 @@ public:
             setProperty("PrimaryUsagePage",(unsigned long long)0x20,32);
             setProperty("PrimaryUsage",(unsigned long long)0x73,32);
             setProperty("ReportInterval",(unsigned long long)100000,32);
+            setProperty("VendorID",(unsigned long long)0x22d9,32);
+            setProperty("ProductID",(unsigned long long)0x2516,32);
+            static bool sensorPersonalityAdded=false;
+            if(!addEventDriverPersonality(0x22d9,0x2516,&sensorPersonalityAdded))return false;
         }
         if(touchOnly) {
             setProperty("PrimaryUsagePage",(unsigned long long)0x0d,32);
@@ -703,6 +780,7 @@ public:
         if(powerKeyOnly) {
             if(&native_buttons_set_sink)native_buttons_set_sink(nullptr,this);
             if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
+            dropCachedDriver();
             IOHIDDevice::stop(provider);
             return;
         }
@@ -710,9 +788,10 @@ public:
         if(!touchOnly && !sensorOnly && !powerKeyOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,this);
         if(sensorOnly && &native_accel_set_sink)native_accel_set_sink(nullptr,nullptr);
         if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
+        dropCachedDriver();
         IOHIDDevice::stop(provider);
     }
-    void free() override {OSSafeReleaseNULL(inputLoop);IOHIDDevice::free();}
+    void free() override {dropCachedDriver();OSSafeReleaseNULL(inputLoop);IOHIDDevice::free();}
 };
 OSDefineMetaClassAndStructors(NativeHidInput,IOHIDDevice)
 extern "C" IOService *native_hid_input_allocate(void) {return new NativeHidInput;}

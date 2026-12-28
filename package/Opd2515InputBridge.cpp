@@ -92,6 +92,8 @@ void *volatile gNativeTouchCtx = nullptr;
 
 int (*volatile gNativeButtonsSink)(void *, uint32_t) = nullptr;
 void *volatile gNativeButtonsCtx = nullptr;
+volatile uint32_t gButtonsInFlight = 0u;
+volatile uint32_t gSynthPowerPulseReq = 0u;
 
 void (*volatile gNativeAccelSink)(void *, int16_t, int16_t, int16_t, int32_t) = nullptr;
 void *volatile gNativeAccelCtx = nullptr;
@@ -145,16 +147,20 @@ void keyIrqWakeCb(void) {
     thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gKeySeq)));
 }
 
-void applyScreenOffState(bool wantOff, const char *reason) {
+int applyScreenOffStateChecked(bool wantOff, const char *reason) {
     if (!gScreenLock) {
         opd2515_backlight_set_screen_off(wantOff ? 1 : 0);
-        return;
+        return 1;
     }
     IOLockLock(gScreenLock);
     const bool wasOff = (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);
     if (wantOff == wasOff) {
         IOLockUnlock(gScreenLock);
-        return;
+        return 0;
+    }
+    if (!wantOff && opd2515_sleep_screen_later() != 0) {
+        IOLockUnlock(gScreenLock);
+        return -1;
     }
     const uint64_t epoch = __atomic_add_fetch(&gScreenEpoch, 1ull, __ATOMIC_RELEASE);
     const char *src = reason ? reason : "btn";
@@ -181,28 +187,40 @@ void applyScreenOffState(bool wantOff, const char *reason) {
         }
         notifyScreenChanged();
         sm8845_usbcon_printf("[btn27:%s] SCREEN OFF (epoch=%llu)\r\n", src, static_cast<unsigned long long>(epoch));
-    } else {
-        if (opd2515_sleep_screen_later() != 0) {
-            IOLockUnlock(gScreenLock);
-            return;
-        }
-        __atomic_add_fetch(&gLockFallbackGen, 1u, __ATOMIC_ACQ_REL);
-        if (gLockFallbackCall) (void)thread_call_cancel(gLockFallbackCall);
-        if (gAudioSleepDelayCall) (void)thread_call_cancel(gAudioSleepDelayCall);
-        opd2515_audio_sleep_async(0);
-        opd2515_backlight_prepare_wake_pct();
-        (void)opd2515_dpu_panel_transition(false, epoch);
-        opd2515_backlight_set_screen_off(0);
-        opd2515_battery_wake_if_slow();
-        opd2515_touch_set_sleep(0);
-        opd2515_sensors_set_sleep(0);
-        opd2515_penchg_set_screen_on(1);
-        opd2515_flash_set_screen_off(0);
-        opd2515_dp_set_screen_off(0);
-        notifyScreenChanged();
-        sm8845_usbcon_printf("[btn27:%s] SCREEN ON (epoch=%llu)\r\n", src, static_cast<unsigned long long>(epoch));
+        IOLockUnlock(gScreenLock);
+        return 1;
     }
+    __atomic_add_fetch(&gLockFallbackGen, 1u, __ATOMIC_ACQ_REL);
+    if (gLockFallbackCall) (void)thread_call_cancel(gLockFallbackCall);
+    if (gAudioSleepDelayCall) (void)thread_call_cancel(gAudioSleepDelayCall);
+    opd2515_audio_sleep_async(0);
+    opd2515_backlight_prepare_wake_pct();
+    bool panelOk = opd2515_dpu_panel_transition(false, epoch);
+    if (!panelOk) {
+        IOSleep(30);
+        panelOk = opd2515_dpu_panel_transition(false, epoch);
+    }
+    if (!panelOk) {
+        opd2515_audio_sleep_async(1);
+        sm8845_usbcon_printf("[btn27:%s] SCREEN ON failed (epoch=%llu)\r\n", src, static_cast<unsigned long long>(epoch));
+        IOLockUnlock(gScreenLock);
+        return -1;
+    }
+    opd2515_backlight_set_screen_off(0);
+    opd2515_battery_wake_if_slow();
+    opd2515_touch_set_sleep(0);
+    opd2515_sensors_set_sleep(0);
+    opd2515_penchg_set_screen_on(1);
+    opd2515_flash_set_screen_off(0);
+    opd2515_dp_set_screen_off(0);
+    notifyScreenChanged();
+    sm8845_usbcon_printf("[btn27:%s] SCREEN ON (epoch=%llu)\r\n", src, static_cast<unsigned long long>(epoch));
     IOLockUnlock(gScreenLock);
+    return 1;
+}
+
+void applyScreenOffState(bool wantOff, const char *reason) {
+    (void)applyScreenOffStateChecked(wantOff, reason);
 }
 
 void asyncWakeWork(thread_call_param_t, thread_call_param_t) {
@@ -366,6 +384,7 @@ void spmiButtonPollThread(void *, wait_result_t) {
     uint32_t maxApids = v8 ? (feat & 0x1fffu) : (feat & 0x7ffu);
     if (maxApids == 0u || maxApids > 4096u) maxApids = 2048u;
     int ponApid = -1, volDnApid = -1;
+    int ponScore = -1, volScore = -1;
     uint32_t volDnMap = 0;
     for (uint32_t apid = 0; apid < maxApids; ++apid) {
         const uint32_t entry = mmioRd32(cmap, static_cast<uint64_t>(apid) * 4u);
@@ -374,11 +393,24 @@ void spmiButtonPollThread(void *, wait_result_t) {
         if (ppid != kPonPpid && ppid != kVolDownPpid) continue;
         const uint32_t ee = mmioRd32(owner, apid * 4u) & 7u;
         const bool irqOwn = v8 ? (entry >> 31) != 0 : (entry & (1u << 24)) != 0;
+        const int score = (ee == 0u ? 2 : 0) + (irqOwn ? 1 : 0);
         if (ppid == kPonPpid) {
-            if (ponApid < 0 || ee == 0u || irqOwn) ponApid = static_cast<int>(apid);
+            if (ponApid >= 0) {
+                IOLog("OPD2515-BTN: duplicate PON APID %u score=%d (best %d score=%d)\n",
+                      apid, score, ponApid, ponScore);
+            }
+            if (score > ponScore) {
+                ponApid = static_cast<int>(apid);
+                ponScore = score;
+            }
         } else {
-            if (volDnApid < 0 || ee == 0u || irqOwn) {
+            if (volDnApid >= 0) {
+                IOLog("OPD2515-BTN: duplicate VOL APID %u score=%d (best %d score=%d)\n",
+                      apid, score, volDnApid, volScore);
+            }
+            if (score > volScore) {
                 volDnApid = static_cast<int>(apid);
+                volScore = score;
                 volDnMap = entry;
             }
         }
@@ -399,8 +431,16 @@ void spmiButtonPollThread(void *, wait_result_t) {
     }
 
     uint32_t prevRawMask = 0;
+    uint32_t stableRawMask = 0;
+    uint32_t debounceCand[4] = {};
+    uint32_t debounceCnt[4] = {};
+    uint32_t latchedSwapVol = 0;
     uint32_t prevMask = 0;
     uint32_t prevSentMask = 0;
+    uint64_t synthHoldUntil = 0;
+    uint64_t synthHoldTicks = 0;
+    nanoseconds_to_absolutetime(50000000ULL, &synthHoldTicks);
+    bool synthAwaitAck = false;
     uint32_t sendTargetMask = 0;
     uint32_t sendRetryCnt = 0;
     uint32_t sendErrLogCnt = 0;
@@ -420,18 +460,45 @@ void spmiButtonPollThread(void *, wait_result_t) {
         // Failed observer reads are not button releases; track physical mask separately from swapped mask.
         uint32_t rawMask = prevRawMask;
         uint8_t sts = 0;
+        bool ponOk = ponApid < 0;
+        bool volOk = volDnApid < 0;
         if (ponApid >= 0 && spmiObsRead8(obs, static_cast<uint32_t>(ponApid), kRegIntRtSts, sts)) {
             rawMask &= ~6u;
             if (sts & kBitPower) rawMask |= (1u << 1); // Consumer Power
             if (sts & kBitResin) rawMask |= (1u << 2); // Consumer Volume Increment
+            ponOk = true;
         }
         if (volDnApid >= 0 && spmiObsRead8(obs, static_cast<uint32_t>(volDnApid), kRegIntRtSts, sts)) {
             rawMask &= ~8u;
             if ((sts & kBitGpio) == 0u) rawMask |= (1u << 3); // Active LOW -> Consumer Volume Decrement
+            volOk = true;
         }
         prevRawMask = rawMask;
-        uint32_t mask = rawMask;
-        if (__atomic_load_n(&gSwapVol, __ATOMIC_ACQUIRE) != 0u) {
+        bool pendingChange = false;
+        auto debounceBit = [&](uint32_t bit, bool sampleOk) {
+            if (!sampleOk) return;
+            const uint32_t sample = (rawMask >> bit) & 1u;
+            if (sample == debounceCand[bit]) {
+                if (debounceCnt[bit] < 2u) ++debounceCnt[bit];
+            } else {
+                debounceCand[bit] = sample;
+                debounceCnt[bit] = 1u;
+            }
+            if (debounceCnt[bit] >= 2u) {
+                if (sample) stableRawMask |= (1u << bit);
+                else stableRawMask &= ~(1u << bit);
+            } else if (sample != ((stableRawMask >> bit) & 1u)) {
+                pendingChange = true;
+            }
+        };
+        debounceBit(1u, ponOk);
+        debounceBit(2u, ponOk);
+        debounceBit(3u, volOk);
+        if ((stableRawMask & 0xcu) == 0u) {
+            latchedSwapVol = __atomic_load_n(&gSwapVol, __ATOMIC_ACQUIRE);
+        }
+        uint32_t mask = stableRawMask;
+        if (latchedSwapVol != 0u) {
             const uint32_t vu = (mask >> 2) & 1u;
             const uint32_t vd = (mask >> 3) & 1u;
             mask = (mask & ~0xcu) | (vd << 2) | (vu << 3);
@@ -451,11 +518,13 @@ void spmiButtonPollThread(void *, wait_result_t) {
             if (prevSentMask & 2u) {
                 const uint32_t relMask = prevSentMask & ~2u;
                 __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&gButtonsInFlight, 1u, __ATOMIC_ACQ_REL);
                 if (int (*sink)(void *, uint32_t) = __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE)) {
                     if (sink(gNativeButtonsCtx, relMask) == 0) {
                         prevSentMask = relMask;
                     }
                 }
+                __atomic_sub_fetch(&gButtonsInFlight, 1u, __ATOMIC_ACQ_REL);
                 IOSleep(10u);
             }
             pressedAt = now;
@@ -511,10 +580,17 @@ void spmiButtonPollThread(void *, wait_result_t) {
             }
         }
         prevMask = mask;
+        if (__atomic_exchange_n(&gSynthPowerPulseReq, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            synthAwaitAck = true;
+            synthHoldUntil = 0;
+        }
         // Guarantee a minimum 45 ms HID Consumer Power pulse so SpringBoard never drops quick taps.
         uint32_t sentMask = mask;
         if (now < minPowerHoldUntil) {
             sentMask |= (1u << 1);
+        }
+        if (synthAwaitAck || (synthHoldUntil != 0 && now < synthHoldUntil)) {
+            sentMask |= (1u << 1); // OR power without stomping volume bits
         }
         // Forward both edges unchanged, including a shutdown hold and volume chords.
         // Only update prevSentMask on confirmed delivery; after 5 rapid retries, back off
@@ -526,6 +602,7 @@ void spmiButtonPollThread(void *, wait_result_t) {
                 sendBackoffUntil = 0ULL;
             }
             if (now >= sendBackoffUntil) {
+                __atomic_add_fetch(&gButtonsInFlight, 1u, __ATOMIC_ACQ_REL);
                 if (int (*sink)(void *, uint32_t) = __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE)) {
                     __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
                     const int rc = sink(gNativeButtonsCtx, sentMask);
@@ -533,6 +610,12 @@ void spmiButtonPollThread(void *, wait_result_t) {
                         prevSentMask = sentMask;
                         sendRetryCnt = 0u;
                         sendBackoffUntil = 0ULL;
+                        if (synthAwaitAck && (sentMask & 2u)) {
+                            synthAwaitAck = false;
+                            synthHoldUntil = now + synthHoldTicks;
+                            pressedAt = now;
+                            minPowerHoldUntil = now + minPowerHoldTicks;
+                        }
                     } else {
                         ++sendRetryCnt;
                         if (sendErrLogCnt < 10u) {
@@ -545,9 +628,11 @@ void spmiButtonPollThread(void *, wait_result_t) {
                         }
                     }
                 }
+                __atomic_sub_fetch(&gButtonsInFlight, 1u, __ATOMIC_ACQ_REL);
             }
         }
-        const bool anyHeld = (mask != 0u) || (sentMask != 0u);
+        const bool anyHeld = (mask != 0u) || (sentMask != 0u) || synthAwaitAck ||
+                             (synthHoldUntil != 0 && now < synthHoldUntil);
         if (!anyHeld) __atomic_store_n(&gKeyDone, keySeq, __ATOMIC_RELEASE);
         if (!anyHeld && opd2515_buttons_is_screen_off() != 0 && opd2515_pmic_keys_armed()) {
             uint64_t deadline = 0;
@@ -555,12 +640,14 @@ void spmiButtonPollThread(void *, wait_result_t) {
             (void)assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gKeySeq)),
                                        THREAD_UNINT, deadline);
             if (__atomic_load_n(&gKeySeq, __ATOMIC_ACQUIRE) != keySeq ||
-                __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE) != 0u) {
+                __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE) != 0u ||
+                __atomic_load_n(&gSynthPowerPulseReq, __ATOMIC_ACQUIRE) != 0u) {
                 (void)clear_wait(current_thread(), THREAD_AWAKENED);
             }
             (void)thread_block(THREAD_CONTINUE_NULL);
         } else {
-            IOSleep((!anyHeld && opd2515_buttons_is_screen_off() != 0) ? 25u : 8u);
+            const bool fastPoll = pendingChange || prevSentMask != 0u || synthAwaitAck;
+            IOSleep((!anyHeld && opd2515_buttons_is_screen_off() != 0 && !fastPoll) ? 25u : 8u);
         }
     }
 }
@@ -578,6 +665,9 @@ void native_buttons_set_sink(int (*sink)(void *, uint32_t), void *ctx) {
     if (!sink) {
         if (ctx != nullptr && ctx != gNativeButtonsCtx) return;
         __atomic_store_n(&gNativeButtonsSink, nullptr, __ATOMIC_RELEASE);
+        for (uint32_t ms = 0u; ms < 200u && __atomic_load_n(&gButtonsInFlight, __ATOMIC_ACQUIRE) != 0u; ++ms) {
+            IOSleep(1);
+        }
         gNativeButtonsCtx = nullptr;
         return;
     }
@@ -619,12 +709,10 @@ void opd2515_buttons_wake_by_touch(void) {
         return;
     }
     if (__atomic_exchange_n(&gTouchWakeBusy, 1u, __ATOMIC_ACQ_REL) != 0u) return;
-    applyScreenOffState(false, "touch-wake");
-    if (int (*sink)(void *, uint32_t) = __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE)) {
-        void *ctx = gNativeButtonsCtx;
-        (void)sink(ctx, 1u << 1); // Consumer Power press so SpringBoard wakes lock screen
-        IOSleep(40);
-        (void)sink(ctx, 0u);
+    if (applyScreenOffStateChecked(false, "touch-wake") == 1) {
+        __atomic_store_n(&gSynthPowerPulseReq, 1u, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&gKeySeq, 1u, __ATOMIC_ACQ_REL);
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gKeySeq)));
     }
     __atomic_store_n(&gTouchWakeBusy, 0u, __ATOMIC_RELEASE);
 }

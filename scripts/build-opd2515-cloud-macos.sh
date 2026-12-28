@@ -87,7 +87,7 @@ done
 DIR="$PWD/out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27"
 RT_DIR="$DIR/runtime"
 IPSW="$PWD/out/ipsw/24A446"
-SEED="$PWD/build/opd2515-data-${DATA_GIB}g.dbr"
+SEED="$PWD/build/opd2515-data-${DATA_GIB}g-v2.dbr"
 CFG="$DEVICE/configs/opd2515_ipados27_defconfig"
 TMP_BUILD=$(mktemp -d "$WORK_ROOT/build.XXXXXXXX")
 cleanup() {
@@ -106,8 +106,24 @@ unixnu_cmd() {
 rm -f "$DIR/xnu-inputs.json"
 unixnu_cmd defconfig opd2515_ipados27_defconfig
 unixnu_cmd fetch
+# Re-apply RamBlock persistence patches against the pinned 00a6e5dd tree on every build.
+if [[ -d drivers/RamBlock/.git ]] || [[ -f drivers/RamBlock/.git ]]; then
+    git -C drivers/RamBlock checkout --force --detach 00a6e5dd6bb1709e817e13daec7986308cfb6d0f
+    git -C drivers/RamBlock reset --hard 00a6e5dd6bb1709e817e13daec7986308cfb6d0f
+    git -C drivers/RamBlock clean -fd
+fi
+for patch in "$DEVICE"/patches/ramblock/*.patch; do
+    [[ -f $patch ]] || continue
+    if git -C drivers/RamBlock apply --reverse --check "$patch" >/dev/null 2>&1; then
+        echo "RamBlock patch already applied: $(basename "$patch")"
+    else
+        git -C drivers/RamBlock apply "$patch"
+    fi
+done
+rm -f build/ramblock/libRamBlock.a build/RamBlock/libRamBlock.a
+find build -name 'libRamBlock.a' -delete 2>/dev/null || true
 mkdir -p build
-seed_args=(--unixnu . --output "$SEED" --gib "$DATA_GIB" --build 24A446 --skip-setup)
+seed_args=(--unixnu . --output "$SEED" --gib "$DATA_GIB" --build 24A446 --skip-setup --min-schema 2)
 if [[ -f "$SEED" ]]; then
     python3 "$DEVICE/scripts/build-opd2515-data-seed.py" "${seed_args[@]}" --if-missing
 else

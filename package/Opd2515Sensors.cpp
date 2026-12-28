@@ -2080,23 +2080,32 @@ static void launchFrpcAttach() {
 }
 
 static void snsAutoStartThread(void *, wait_result_t) {
-    // Wait up to 60s for ADSP IPCRTR + FastRPC + SNS_CLIENT_SVC + VFS sensors_registry.bin
-    for (uint32_t sec = 0u; sec < 60u; ++sec) {
-        IOSleep(1000);
-        if (!gSns) break;
-        if (__atomic_load_n(&gSns->frpcThreadRunning, __ATOMIC_ACQUIRE)) {
-            thread_terminate(current_thread());
-            return;
+    // Wait up to 120s for ADSP IPCRTR + FastRPC + SNS_CLIENT_SVC + VFS sensors_registry.bin.
+    // Retry attach/start up to 3 times and exit only after the accelerometer stream is active.
+    for (uint32_t attempt = 0u; attempt < 3u; ++attempt) {
+        bool ready = false;
+        for (uint32_t sec = 0u; sec < 120u; ++sec) {
+            IOSleep(1000);
+            if (!gSns) break;
+            if (__atomic_load_n(&gSns->frpcThreadRunning, __ATOMIC_ACQUIRE) &&
+                gSns->slots[kKindAccel].active) {
+                thread_terminate(current_thread());
+                return;
+            }
+            if (!__atomic_load_n(&gSns->ipcrtrUp, __ATOMIC_ACQUIRE) ||
+                !__atomic_load_n(&gSns->frpcUp, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&gSns->snsPort, __ATOMIC_ACQUIRE) == 0u) {
+                continue;
+            }
+            loadRegArchiveIfNeeded();
+            if (!gSns->regBlob) continue;
+            ready = true;
+            break;
         }
-        if (!__atomic_load_n(&gSns->ipcrtrUp, __ATOMIC_ACQUIRE) ||
-            !__atomic_load_n(&gSns->frpcUp, __ATOMIC_ACQUIRE) ||
-            __atomic_load_n(&gSns->snsPort, __ATOMIC_ACQUIRE) == 0u) {
-            continue;
-        }
-        loadRegArchiveIfNeeded();
-        if (!gSns->regBlob) continue;
+        if (!ready || !gSns) break;
 
-        sm8845_usbcon_printf("[sns] auto-start: VFS registry ready, attaching ADSP SSC sensors...\r\n");
+        sm8845_usbcon_printf("[sns] auto-start: VFS registry ready, attaching ADSP SSC sensors (try %u)...\r\n",
+                             attempt + 1u);
         launchFrpcAttach();
         // Wait up to 6s for FastRPC attach + ODM/vendor registry parse (typically ~1.5s)
         for (uint32_t w = 0u; w < 30u; ++w) {
@@ -2116,7 +2125,8 @@ static void snsAutoStartThread(void *, wait_result_t) {
                 snsStartDefault(10u);
             }
         }
-        break;
+        if (gSns->slots[kKindAccel].active) break;
+        IOSleep(1500);
     }
     thread_terminate(current_thread());
 }
@@ -2301,9 +2311,17 @@ extern "C" void opd2515_sensors_set_sleep(int sleeping) {
         }
     } else {
         if (__atomic_exchange_n(&gSns->sleeping, 0u, __ATOMIC_ACQ_REL) == 1u) {
-            if (gSns->wasDoActiveBeforeSleep)    (void)snsSetStream(kKindDevOrient, true, 0u);
-            if (gSns->wasAccelActiveBeforeSleep) (void)snsSetStream(kKindAccel, true, gSns->snsAccelHz);
-            if (gSns->wasLightActiveBeforeSleep && gSns->activeAlsKind >= 0) {
+            if (gSns->wasDoActiveBeforeSleep && !snsSetStream(kKindDevOrient, true, 0u)) {
+                IOSleep(100);
+                (void)snsSetStream(kKindDevOrient, true, 0u);
+            }
+            if (gSns->wasAccelActiveBeforeSleep && !snsSetStream(kKindAccel, true, gSns->snsAccelHz)) {
+                IOSleep(100);
+                (void)snsSetStream(kKindAccel, true, gSns->snsAccelHz);
+            }
+            if (gSns->wasLightActiveBeforeSleep && gSns->activeAlsKind >= 0 &&
+                !snsSetStream(static_cast<uint32_t>(gSns->activeAlsKind), true, 0u)) {
+                IOSleep(100);
                 (void)snsSetStream(static_cast<uint32_t>(gSns->activeAlsKind), true, 0u);
             }
             sm8845_usbcon_printf("[sns] wake: resumed streams (accel=%u do=%u als=%u)\r\n",
@@ -2407,16 +2425,15 @@ extern "C" int opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3],
                                              uint8_t *outHallOn,
                                              uint8_t *outHallClosed) {
     if (!gSns) return 0;
+    const SnsSlot &acc = gSns->slots[kKindAccel];
+    const uint32_t samplesBefore = acc.samples;
+    if (acc.samples == 0u || acc.lastValCount < 3u) return 0;
     if (outAccelMmS2) {
-        const SnsSlot &acc = gSns->slots[kKindAccel];
-        if (acc.lastValCount >= 3u) {
-            outAccelMmS2[0] = acc.lastVals[0];
-            outAccelMmS2[1] = acc.lastVals[1];
-            outAccelMmS2[2] = acc.lastVals[2];
-        } else {
-            outAccelMmS2[0] = outAccelMmS2[1] = outAccelMmS2[2] = 0;
-        }
+        outAccelMmS2[0] = acc.lastVals[0];
+        outAccelMmS2[1] = acc.lastVals[1];
+        outAccelMmS2[2] = acc.lastVals[2];
     }
+    if (acc.samples != samplesBefore) return 0;
     if (outOrient) {
         int32_t o = __atomic_load_n(&gSns->pubOrient, __ATOMIC_ACQUIRE);
         *outOrient = (o >= 0 && o <= 3) ? static_cast<int8_t>(o) : static_cast<int8_t>(-1);

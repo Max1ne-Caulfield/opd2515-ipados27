@@ -18,6 +18,11 @@ ENVIRONMENT = {
         "CI_ENABLE_METAL_GPU": "0",
     }
 }
+REQUIRED_JOBS = (
+    "org.unixnu.anisetted",
+    "org.unixnu.corefp-helper",
+    "org.unixnu.sapd",
+)
 
 
 def load_script(path):
@@ -55,8 +60,11 @@ def run(script, *args):
 def build(tools, work, stage, runtime):
     auth = tools / "apple-auth-store"
     compat, music, helper = work / "compat", work / "music", work / "helper"
+    icon = work / "icon-sw-ci"
     daemon = work / "anisetted/unixnu-anisetted"
+    sapd = work / "sapd/unixnu-sapd"
     daemon.parent.mkdir()
+    sapd.parent.mkdir()
     flags = ["--pagesize", "4096"]
     target = ["--target", "arm64e-apple-ios27.0", *flags]
     run(auth / "scripts/build-compat.py", "--output", compat, *target)
@@ -65,13 +73,25 @@ def build(tools, work, stage, runtime):
     run(tools / "music-bridge/build.py", music, "ios27", *flags)
     # The helper's foreign ELF loader explicitly requires the plain arm64 slice.
     run(tools / "corefp-helper/build.py", helper, "ios27", *flags)
+    run(tools / "icon-sw-ci/build.py", icon, *flags)
+    run(auth / "sapd/scripts/build-sapd.py", "--output", sapd, "--sign",
+        "--cache-dir", work / "unicorn", "--pagesize", "4096")
 
     hashes = {}
+    engines = stage / "auth/libexec/unixnu-fp-engines"
+    engines.mkdir(parents=True, exist_ok=True)
+    run(auth / "sapd/scripts/fetch-fp-engines.py", "--cache-dir", work / "fp-engines",
+        "--output", engines)
+    run(auth / "sapd/scripts/fetch-aoskit.py", "--cache-dir", work / "aoskit",
+        "--output", engines)
+
     for directory, binary in [
         ("lib", compat / "lib/libunixnu_apple_auth_store.dylib"),
         ("lib", music / "lib/libunixnu_music_bridge.dylib"),
+        ("lib", icon / "lib/libunixnu_icon_sw_ci.dylib"),
         ("libexec", daemon),
         ("libexec", helper / "bin/unixnu-corefp-helper"),
+        ("libexec", sapd),
     ]:
         dest = stage / "auth" / directory / binary.name
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -81,7 +101,11 @@ def build(tools, work, stage, runtime):
 
     jobs = work / "daemons"
     jobs.mkdir()
-    for name, base in [("anisetted", auth / "anisetted"), ("corefp-helper", helper / "daemons")]:
+    for name, base in [
+        ("anisetted", auth / "anisetted"),
+        ("corefp-helper", helper / "daemons"),
+        ("sapd", auth / "sapd"),
+    ]:
         filename = f"org.unixnu.{name}.plist"
         job = plistlib.loads((base / filename).read_bytes())
         job["ProgramArguments"][0] = f"/usr/libexec/unixnu-{name}"
@@ -103,11 +127,13 @@ def launchd(args, work, stage, scripts, runtime):
     elif args.os_image:
         with runtime.os_mount(args.os_image.resolve(), work) as mount:
             shutil.copyfile(mount / "System/Library" / CACHE, source)
-    else:
+    elif args.binaries_only:
         print("No launchd cache supplied or staged; staging binaries only", file=sys.stderr)
         return None
+    else:
+        raise SystemExit("No launchd cache supplied or staged")
 
-    # UniXNU rejects duplicate owner jobs. Replace only our two jobs on reruns.
+    # UniXNU rejects duplicate owner jobs. Replace only our jobs on reruns.
     data = plistlib.loads(source.read_bytes())
     jobs = work / "daemons"
     for path in jobs.glob("*.plist"):
@@ -116,6 +142,26 @@ def launchd(args, work, stage, scripts, runtime):
     cache = stage / CACHE
     report = runtime.merge_launchd_cache(source, jobs, cache, job_environment=ENVIRONMENT)
     report.update(runtime.sign_launchd_cache(cache))
+    merged = plistlib.loads(cache.read_bytes())
+    labels = {
+        job.get("Label")
+        for job in merged.get("LaunchDaemons", {}).values()
+        if isinstance(job, dict)
+    }
+    missing = [label for label in REQUIRED_JOBS if label not in labels]
+    if missing:
+        raise SystemExit(f"merged launchd.plist missing daemons: {missing}")
+    env = merged.get("EnvironmentVariables") or merged.get("LaunchDaemons")
+    agent_env = None
+    for job in merged.get("LaunchDaemons", {}).values():
+        if isinstance(job, dict) and job.get("Label") == "com.apple.iconservices.iconservicesagent":
+            agent_env = job.get("EnvironmentVariables")
+            break
+    if not agent_env or agent_env.get("CI_ENABLE_METAL_GPU") != "0":
+        # job_environment may land as a top-level or per-job map depending on the merger.
+        top = merged.get("EnvironmentVariables", {})
+        if not (isinstance(top, dict) and "com.apple.iconservices.iconservicesagent" in str(merged)):
+            raise SystemExit("merged launchd.plist missing iconservicesagent environment")
     return report
 
 
@@ -154,6 +200,7 @@ def main():
         source.add_argument("--" + option, type=Path)
     parser.add_argument("--work", type=Path)
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--binaries-only", action="store_true")
     args = parser.parse_args()
     if args.work:
         args.work.mkdir(parents=True, exist_ok=True)

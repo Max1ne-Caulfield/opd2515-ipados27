@@ -278,7 +278,7 @@ diff --color -ruN a/osfmk/arm/pmap/pmap_data.h b/osfmk/arm/pmap/pmap_data.h
 diff --color -ruN a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 --- a/osfmk/arm64/arm_vm_init.c	2026-11-11 06:35:53
 +++ b/osfmk/arm64/arm_vm_init.c	2026-11-11 13:50:42
-@@ -377,6 +377,29 @@
+@@ -377,6 +377,32 @@
  SECURITY_READ_ONLY_LATE(static uint64_t)                  arm_vm_excluded_size;
  
  /*
@@ -296,19 +296,22 @@ diff --color -ruN a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 + * of the addresses the kernel map's ranges share, 2 GiB of about 3 GiB on a board with 6 GiB, and allocations failed
 + * with KERN_NO_SPACE. memory-outside=0 leaves the memory alone.
 + */
-+#define ARM_VM_OUTSIDE_RANGES 16
++#define ARM_VM_OUTSIDE_RANGES 64
++#define ARM_VM_OUTSIDE_MAX_DEPTH 32
 +SECURITY_READ_ONLY_LATE(pmap_paddr_t)                   arm_vm_outside_base;
 +SECURITY_READ_ONLY_LATE(pmap_paddr_t)                   arm_vm_outside_end;
 +SECURITY_READ_ONLY_LATE(vm_map_address_t)               arm_vm_outside_va;
 +SECURITY_READ_ONLY_LATE(vm_map_address_t)               arm_vm_outside_va_end;
 +SECURITY_READ_ONLY_LATE(static arm_vm_excluded_range_t) arm_vm_outside_table[ARM_VM_OUTSIDE_RANGES];
 +SECURITY_READ_ONLY_LATE(static unsigned int)            arm_vm_outside_count;
++SECURITY_READ_ONLY_LATE(static unsigned int)            arm_vm_outside_dropped;
++SECURITY_READ_ONLY_LATE(static unsigned int)            arm_vm_outside_wrapped;
 +
 +/*
   * Bounds of the kernelcache; used for accounting.
   */
  SECURITY_READ_ONLY_LATE(vm_offset_t) arm_vm_kernelcache_phys_start;
-@@ -585,6 +608,113 @@
+@@ -585,6 +608,140 @@
  	arm_vm_excluded_size = arm_vm_excluded_bytes(gPhysBase, span_end);
  }
  
@@ -324,32 +327,44 @@ diff --color -ruN a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 +	}
 +	memcpy(base, pairs + offset, sizeof(*base));
 +	memcpy(&size, pairs + offset + sizeof(*base), sizeof(size));
++	if (size != 0 && *base > UINT64_MAX - size) {
++		arm_vm_outside_wrapped = 1;
++		return false;
++	}
 +	*end = *base + size;
 +	return true;
 +}
 +
 +/* Add [base, end) to the table of runs, less the reserved ranges from `from` on. */
 +static void
-+arm_vm_outside_add(uint64_t base, uint64_t end, const uint8_t *reserved, unsigned int reserved_size, unsigned int from)
++arm_vm_outside_add(uint64_t base, uint64_t end, const uint8_t *reserved, unsigned int reserved_size, unsigned int from, unsigned int depth)
 +{
 +	uint64_t r_base, r_end;
 +
++	if (depth > ARM_VM_OUTSIDE_MAX_DEPTH || arm_vm_outside_wrapped) {
++		arm_vm_outside_dropped++;
++		return;
++	}
 +	for (unsigned int i = from; arm_vm_outside_pair(reserved, reserved_size, i, &r_base, &r_end); i++) {
 +		if (r_end <= r_base || r_end <= base || r_base >= end) {
 +			continue;
 +		}
 +		if (base < r_base) {
-+			arm_vm_outside_add(base, r_base, reserved, reserved_size, i + 1);
++			arm_vm_outside_add(base, r_base, reserved, reserved_size, i + 1, depth + 1);
 +		}
 +		if (end > r_end) {
-+			arm_vm_outside_add(r_end, end, reserved, reserved_size, i + 1);
++			arm_vm_outside_add(r_end, end, reserved, reserved_size, i + 1, depth + 1);
 +		}
 +		return;
 +	}
 +	/* Whole pages only; a page partly outside the run is not the kernel's. */
 +	base = (base + PAGE_MASK) & ~((uint64_t)PAGE_MASK);
 +	end &= ~((uint64_t)PAGE_MASK);
-+	if (base >= end || arm_vm_outside_count >= ARM_VM_OUTSIDE_RANGES) {
++	if (base >= end) {
++		return;
++	}
++	if (arm_vm_outside_count >= ARM_VM_OUTSIDE_RANGES) {
++		arm_vm_outside_dropped++;
 +		return;
 +	}
 +	arm_vm_outside_table[arm_vm_outside_count].base = base;
@@ -376,15 +391,30 @@ diff --color -ruN a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 +	    SecureDTGetProperty(chosen, "darwinboot-memory-outside", (void const **)&pairs, &pairs_size) != kSuccess) {
 +		return;
 +	}
++	if ((pairs_size & 15u) != 0) {
++		return;
++	}
 +	if (SecureDTGetProperty(chosen, "darwinboot-memory-outside-kept", (void const **)&reserved, &reserved_size) != kSuccess) {
 +		reserved = NULL;
 +		reserved_size = 0;
++	} else if ((reserved_size & 15u) != 0) {
++		return;
 +	}
++	arm_vm_outside_wrapped = 0;
++	arm_vm_outside_dropped = 0;
 +	for (unsigned int i = 0; arm_vm_outside_pair(pairs, pairs_size, i, &base, &end); i++) {
++		if (arm_vm_outside_wrapped) {
++			arm_vm_outside_count = 0;
++			return;
++		}
 +		if (end <= base || base < gDramBase || end > gPhysBase) {
 +			continue;
 +		}
-+		arm_vm_outside_add(base, end, reserved, reserved_size, 0);
++		arm_vm_outside_add(base, end, reserved, reserved_size, 0, 0);
++	}
++	if (arm_vm_outside_wrapped) {
++		arm_vm_outside_count = 0;
++		return;
 +	}
 +	for (unsigned int i = 0; i < arm_vm_outside_count; i++) {
 +		low = MIN(low, arm_vm_outside_table[i].base);

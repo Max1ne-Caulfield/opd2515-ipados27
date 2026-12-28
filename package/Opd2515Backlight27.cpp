@@ -228,7 +228,13 @@ public:
         bool enterWork = false;
         maybePromotePendingDropLocked(now);
         if (pct == 0) {
-            if (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0u || gPendingOff == 0) {
+            const uint32_t offNow = __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE);
+            if (!offNow && now < gWakeIgnoreDimUntil) {
+                // Ignore CoreBrightness delayed pct==0 blanking immediately after wake.
+                IOLockUnlock(gLock);
+                return kIOReturnSuccess;
+            }
+            if (offNow == 0u || gPendingOff == 0) {
                 scheduleScreenStateLocked(1);
                 enterWork = true;
             }
