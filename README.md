@@ -10,8 +10,44 @@ Clean-room open-source **UniXNU Format-2** device repository for booting native 
 
 **Status: Wi-Fi 7 / AirDrop / Bluetooth / Audio / GPU / Touch working · Apple ID sign-in in live testing · Wave 4+5 merged to main**
 
+## 中文简介
+
+这是将原生 iPadOS 27.0.1（24A446）移植到 OPPO Pad Mini（OPD2515，SM8845P）的 clean-room UniXNU Format-2 设备仓库，Android 16 双系统无损共存，不分发 Apple IPSW、预编译内核或厂商固件。
+
+**当前状态：Wi-Fi 7 / AirDrop / 蓝牙 / 音频 / GPU / 触控已通 · Apple ID 登录实测中 · Wave 4+5 已合并到 main**
+
+**硬件状态概览（已通 Working）：**
+
+- 双系统与存储
+- 8 核 SMP
+- Adreno 829 GPU
+- 120Hz 显示
+- 触控与按键
+- Wi-Fi 7
+- 蓝牙 5.4
+- 双扬声器与双麦
+- 电池/快充/Pencil
+- 热管理
+
+**测试中（Testing）：**
+
+- 约 10GiB 全内存
+- 硬件深睡与单点唤醒
+- 传感器与自动旋转
+- 图标渲染与中文区域
+
+**进行中的工作：**
+
+- [ ] Apple ID 双重认证后登录
+- [ ] 整夜深睡耗电测量
+- [ ] 原生相机与手电筒
+- [ ] 流畅度与冷启动速度
+
+> 安全红线见下方 Safety Redlines，刷机前请完整阅读，切勿 flash/erase 关键分区。
+
 ## Contents
 
+- [中文简介](#中文简介)
 - [Current Hardware Status](#current-hardware-status-2026-12-28-real-device)
 - [Milestone Roadmap](#milestone-roadmap)
 - [Repository Layout](#repository-layout)
