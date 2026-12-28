@@ -90,7 +90,7 @@ namespace {
 void (*volatile gNativeTouchSink)(void *) = nullptr;
 void *volatile gNativeTouchCtx = nullptr;
 
-void (*volatile gNativeButtonsSink)(void *, uint32_t) = nullptr;
+int (*volatile gNativeButtonsSink)(void *, uint32_t) = nullptr;
 void *volatile gNativeButtonsCtx = nullptr;
 
 void (*volatile gNativeAccelSink)(void *, int16_t, int16_t, int16_t, int32_t) = nullptr;
@@ -209,8 +209,8 @@ void asyncWakeWork(thread_call_param_t, thread_call_param_t) {
     applyScreenOffState(false, "pwr-wake");
 }
 
-void lockFallbackWork(thread_call_param_t param, thread_call_param_t) {
-    const uint32_t expectedGen = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param));
+void lockFallbackWork(thread_call_param_t /*param0*/, thread_call_param_t param1) {
+    const uint32_t expectedGen = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param1));
     const uint64_t expectedEpoch = __atomic_load_n(&gLockFallbackEpoch, __ATOMIC_ACQUIRE);
     if (__atomic_load_n(&gLockFallbackGen, __ATOMIC_ACQUIRE) != expectedGen) return;
     if (opd2515_buttons_is_screen_off() != 0) return;
@@ -280,7 +280,7 @@ void onGoodixTouchFrame(void *) {
         for (uint32_t i = 0; i < n; ++i) {
             const int32_t id = opd2515_touch_id[i];
             if (id >= 0 && id < 32 && (cancelMask & (1u << id)) != 0u) continue;
-            ids[out] = static_cast<int>(id & 0xff);
+            ids[out] = static_cast<int>((id & 0xff) + 1);
             xs[out] = normCoord(opd2515_touch_x[i], maxX);
             ys[out] = normCoord(opd2515_touch_y[i], maxY);
             ++out;
@@ -401,6 +401,12 @@ void spmiButtonPollThread(void *, wait_result_t) {
     uint32_t prevRawMask = 0;
     uint32_t prevMask = 0;
     uint32_t prevSentMask = 0;
+    uint32_t sendTargetMask = 0;
+    uint32_t sendRetryCnt = 0;
+    uint32_t sendErrLogCnt = 0;
+    uint64_t sendBackoffUntil = 0;
+    uint64_t sendBackoffTicks = 0;
+    nanoseconds_to_absolutetime(250000000ULL, &sendBackoffTicks);
     uint32_t pwrLogCount = 0;
     uint64_t pressedAt = 0;
     uint64_t minPowerHoldUntil = 0;
@@ -445,9 +451,10 @@ void spmiButtonPollThread(void *, wait_result_t) {
             if (prevSentMask & 2u) {
                 const uint32_t relMask = prevSentMask & ~2u;
                 __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
-                prevSentMask = relMask;
-                if (void (*sink)(void *, uint32_t) = __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE)) {
-                    sink(gNativeButtonsCtx, relMask);
+                if (int (*sink)(void *, uint32_t) = __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE)) {
+                    if (sink(gNativeButtonsCtx, relMask) == 0) {
+                        prevSentMask = relMask;
+                    }
                 }
                 IOSleep(10u);
             }
@@ -510,18 +517,41 @@ void spmiButtonPollThread(void *, wait_result_t) {
             sentMask |= (1u << 1);
         }
         // Forward both edges unchanged, including a shutdown hold and volume chords.
+        // Only update prevSentMask on confirmed delivery; after 5 rapid retries, back off
+        // to 250 ms intervals so a failed release never leaves a button stuck pressed.
         if (sentMask != prevSentMask) {
-            __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
-            prevSentMask = sentMask;
-            if (void (*sink)(void *, uint32_t) = __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE)) {
-                sink(gNativeButtonsCtx, sentMask);
+            if (sentMask != sendTargetMask) {
+                sendTargetMask = sentMask;
+                sendRetryCnt = 0u;
+                sendBackoffUntil = 0ULL;
+            }
+            if (now >= sendBackoffUntil) {
+                if (int (*sink)(void *, uint32_t) = __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE)) {
+                    __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
+                    const int rc = sink(gNativeButtonsCtx, sentMask);
+                    if (rc == 0) {
+                        prevSentMask = sentMask;
+                        sendRetryCnt = 0u;
+                        sendBackoffUntil = 0ULL;
+                    } else {
+                        ++sendRetryCnt;
+                        if (sendErrLogCnt < 10u) {
+                            ++sendErrLogCnt;
+                            sm8845_usbcon_printf("[btn27] hid send mask=0x%x rc=0x%x try=%u\r\n",
+                                                 sentMask, static_cast<unsigned>(rc), sendRetryCnt);
+                        }
+                        if (sendRetryCnt >= 5u) {
+                            sendBackoffUntil = now + sendBackoffTicks;
+                        }
+                    }
+                }
             }
         }
         const bool anyHeld = (mask != 0u) || (sentMask != 0u);
         if (!anyHeld) __atomic_store_n(&gKeyDone, keySeq, __ATOMIC_RELEASE);
         if (!anyHeld && opd2515_buttons_is_screen_off() != 0 && opd2515_pmic_keys_armed()) {
             uint64_t deadline = 0;
-            clock_interval_to_deadline(1000u, NSEC_PER_MSEC, &deadline);
+            clock_interval_to_deadline(25u, NSEC_PER_MSEC, &deadline);
             (void)assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gKeySeq)),
                                        THREAD_UNINT, deadline);
             if (__atomic_load_n(&gKeySeq, __ATOMIC_ACQUIRE) != keySeq ||
@@ -544,7 +574,13 @@ void native_touch_set_sink(void (*sink)(void *), void *ctx) {
     __atomic_store_n(&gNativeTouchSink, sink, __ATOMIC_RELEASE);
 }
 
-void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *ctx) {
+void native_buttons_set_sink(int (*sink)(void *, uint32_t), void *ctx) {
+    if (!sink) {
+        if (ctx != nullptr && ctx != gNativeButtonsCtx) return;
+        __atomic_store_n(&gNativeButtonsSink, nullptr, __ATOMIC_RELEASE);
+        gNativeButtonsCtx = nullptr;
+        return;
+    }
     gNativeButtonsCtx = ctx;
     __atomic_store_n(&gNativeButtonsSink, sink, __ATOMIC_RELEASE);
 }
@@ -584,11 +620,11 @@ void opd2515_buttons_wake_by_touch(void) {
     }
     if (__atomic_exchange_n(&gTouchWakeBusy, 1u, __ATOMIC_ACQ_REL) != 0u) return;
     applyScreenOffState(false, "touch-wake");
-    if (void (*sink)(void *, uint32_t) = __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE)) {
+    if (int (*sink)(void *, uint32_t) = __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE)) {
         void *ctx = gNativeButtonsCtx;
-        sink(ctx, 1u << 1); // Consumer Power press so SpringBoard wakes lock screen
+        (void)sink(ctx, 1u << 1); // Consumer Power press so SpringBoard wakes lock screen
         IOSleep(40);
-        sink(ctx, 0u);
+        (void)sink(ctx, 0u);
     }
     __atomic_store_n(&gTouchWakeBusy, 0u, __ATOMIC_RELEASE);
 }
@@ -690,6 +726,7 @@ static void sensorHidBridgeThread(void *, wait_result_t) {
             if (orient >= 0 && orient <= 3 && static_cast<int32_t>(orient) != lastOrient) {
                 lastOrient = static_cast<int32_t>(orient);
                 opd2515_buttons_set_display_rotation(static_cast<uint32_t>(orient), -1);
+                sm8845_usbcon_printf("[hid-sns] bridge orient -> %d\r\n", static_cast<int>(orient));
             }
             __atomic_fetch_add(&gAccelInFlight, 1u, __ATOMIC_ACQ_REL);
             if (auto sink = __atomic_load_n(&gNativeAccelSink, __ATOMIC_ACQUIRE)) {
@@ -703,7 +740,7 @@ static void sensorHidBridgeThread(void *, wait_result_t) {
             }
             __atomic_fetch_sub(&gAccelInFlight, 1u, __ATOMIC_ACQ_REL);
         }
-        IOSleep(60);
+        IOSleep(100);
     }
 }
 
@@ -764,7 +801,7 @@ void opd2515_touch_hid_stylus(uint8_t flags, uint16_t x, uint16_t y,
         __atomic_store_n(&gStylusActive, 1u, __ATOMIC_RELEASE);
         int nx = normCoord(static_cast<int32_t>(x), maxX);
         int ny = normCoord(static_cast<int32_t>(y), maxY);
-        int id = 11;
+        int id = 12;
         publishTouchFrame(1u, &nx, &ny, &id);
     } else if (__atomic_exchange_n(&gStylusActive, 0u, __ATOMIC_ACQ_REL) != 0u) {
         int zero = 0;

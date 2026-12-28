@@ -138,63 +138,33 @@ static const char zh_locale_plist[] =
  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
  "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
  "<plist version=\"1.0\"><dict>\n"
- "<key>AppleLanguages</key><array><string>zh-Hans-CN</string><string>en</string></array>\n"
+ "<key>AppleLanguages</key><array><string>zh-Hans-CN</string><string>zh-Hans</string><string>en</string></array>\n"
  "<key>AppleLocale</key><string>zh_CN</string>\n"
+ "<key>AppleLanguagesDidMigrate</key><string>24A446</string>\n"
+ "<key>AppleLanguagesSchemaVersion</key><integer>4000</integer>\n"
  "<key>AppleKeyboards</key><array><string>zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=Automatic</string><string>en_US@sw=QWERTY;hw=Automatic</string></array>\n"
  "<key>CAEnableDeepFramebuffer</key><false/>\n"
  "<key>CAEnableFramebufferCompression</key><false/>\n"
  "<key>CAEnableIOSurfaceCompression</key><false/>\n"
  "</dict></plist>\n";
 
-// One-shot default locale initializer: seeds Simplified Chinese (zh-Hans-CN / zh_CN) on first boot
-// of a fresh or unseeded Data store. A marker file keeps later user language choices untouched.
-static int opd2515_init_zh_hans_locale(proc_t p, uint64_t scratch) {
- int locale_zh = 1;
- PE_parse_boot_argn("locale-zh", &locale_zh, sizeof(locale_zh));
- if (locale_zh != 1) return 0;
+static int opd2515_write_plist_file(proc_t p, uint64_t scratch, const char *path,
+                                    const char *content, uid_t uid, gid_t gid) {
+ char tmp_path[192];
+ int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+ if (tn <= 0 || tn >= (int)sizeof(tmp_path) || strlen(path) >= 192) return ENAMETOOLONG;
 
- const char *marker = "/private/var/ngpu/locale-zh-hans-2";
  int32_t result = 0;
- int err = copyout(marker, scratch, strlen(marker) + 1);
- if (err) return err;
- struct open_args ck = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
- if (open(p, &ck, &result) == 0) {
-  struct close_args cl = {.fd = result};
-  (void)sys_close(p, &cl, &result);
-  return 0;
- }
-
- static const char *const dirs[] = {
-  "/private/var/mobile",
-  "/private/var/mobile/Library",
-  "/private/var/mobile/Library/Preferences",
-  "/private/var/ngpu",
- };
- for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
-  err = copyout(dirs[i], scratch, strlen(dirs[i]) + 1);
-  if (err) return err;
-  struct mkdir_args md = {.path = scratch, .mode = 0755};
-  err = mkdir(p, &md, &result);
-  if (err && err != EEXIST) return err;
- }
-
- const char *stale = "/private/var/mobile/Library/Preferences/.GlobalPreferences_m.plist";
- if (copyout(stale, scratch, strlen(stale) + 1) == 0) {
-  struct unlink_args rm = {.path = scratch};
-  (void)unlink(p, &rm, &result);
- }
-
- const char *prefs = "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist";
- err = copyout(prefs, scratch, strlen(prefs) + 1);
+ int err = copyout(tmp_path, scratch, strlen(tmp_path) + 1);
  if (err) return err;
  struct open_args op = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
  err = open(p, &op, &result);
  if (err) return err;
  int fd = result;
- const size_t total = strlen(zh_locale_plist);
+ const size_t total = strlen(content);
  for (size_t sent = 0; sent < total;) {
   size_t piece = total - sent < 0x1f0 ? total - sent : 0x1f0;
-  if ((err = copyout(zh_locale_plist + sent, scratch + 0x200, piece))) break;
+  if ((err = copyout(content + sent, scratch + 0x200, piece))) break;
   struct write_args wr = {.fd = fd, .cbuf = scratch + 0x200, .nbyte = piece};
   user_ssize_t written = 0;
   if ((err = write(p, &wr, &written))) break;
@@ -202,7 +172,7 @@ static int opd2515_init_zh_hans_locale(proc_t p, uint64_t scratch) {
   sent += piece;
  }
  if (!err) {
-  struct fchown_args own = {.fd = fd, .uid = 501, .gid = 501};
+  struct fchown_args own = {.fd = fd, .uid = uid, .gid = gid};
   err = fchown(p, &own, &result);
  }
  if (!err) {
@@ -219,21 +189,109 @@ static int opd2515_init_zh_hans_locale(proc_t p, uint64_t scratch) {
   if (!err) err = cerr;
  }
  if (!err) {
-  err = copyout(marker, scratch, strlen(marker) + 1);
+  err = copyout(tmp_path, scratch, strlen(tmp_path) + 1);
+  if (!err) err = copyout(path, scratch + 0x100, strlen(path) + 1);
   if (!err) {
+   struct rename_args rn = {.from = scratch, .to = scratch + 0x100};
+   err = rename(p, &rn, &result);
+  }
+ }
+ if (err) {
+  if (copyout(tmp_path, scratch, strlen(tmp_path) + 1) == 0) {
+   struct unlink_args rm = {.path = scratch};
+   (void)unlink(p, &rm, &result);
+  }
+ }
+ return err;
+}
+
+// One-shot default locale initializer: seeds Simplified Chinese (zh-Hans-CN / zh_CN)
+// across mobile, root, and system-wide GlobalPreferences plists. A marker file keeps
+// later user language choices untouched.
+static int opd2515_init_zh_hans_locale(proc_t p, uint64_t scratch) {
+ int locale_zh = 1;
+ PE_parse_boot_argn("locale-zh", &locale_zh, sizeof(locale_zh));
+ if (locale_zh != 1) {
+  if (&sm8845_usbcon_printf) sm8845_usbcon_printf("[boot] locale-zh-hans-3: disabled\r\n");
+  return 0;
+ }
+
+ const char *marker = "/private/var/ngpu/locale-zh-hans-3";
+ int32_t result = 0;
+ int err = copyout(marker, scratch, strlen(marker) + 1);
+ if (err) {
+  if (&sm8845_usbcon_printf) sm8845_usbcon_printf("[boot] locale-zh-hans-3: copyout err=%d\r\n", err);
+  return err;
+ }
+ struct open_args ck = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
+ if (open(p, &ck, &result) == 0) {
+  struct close_args cl = {.fd = result};
+  (void)sys_close(p, &cl, &result);
+  if (&sm8845_usbcon_printf) sm8845_usbcon_printf("[boot] locale-zh-hans-3: already done\r\n");
+  return 0;
+ }
+
+ static const char *const dirs[] = {
+  "/private/var/mobile",
+  "/private/var/mobile/Library",
+  "/private/var/mobile/Library/Preferences",
+  "/private/var/root",
+  "/private/var/root/Library",
+  "/private/var/root/Library/Preferences",
+  "/private/var/preferences",
+  "/private/var/ngpu",
+ };
+ for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+  err = copyout(dirs[i], scratch, strlen(dirs[i]) + 1);
+  if (err) continue;
+  struct mkdir_args md = {.path = scratch, .mode = 0755};
+  int derr = mkdir(p, &md, &result);
+  if (derr && derr != EEXIST) {
+   printf("opd2515 locale mkdir %s failed: %d\n", dirs[i], derr);
+  }
+ }
+
+ static const char *const stales[] = {
+  "/private/var/mobile/Library/Preferences/.GlobalPreferences_m.plist",
+  "/private/var/root/Library/Preferences/.GlobalPreferences_m.plist",
+ };
+ for (unsigned i = 0; i < sizeof(stales) / sizeof(stales[0]); ++i) {
+  if (copyout(stales[i], scratch, strlen(stales[i]) + 1) == 0) {
+   struct unlink_args rm = {.path = scratch};
+   (void)unlink(p, &rm, &result);
+  }
+ }
+
+ int merr = opd2515_write_plist_file(
+  p, scratch, "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist",
+  zh_locale_plist, 501, 501);
+ int rerr = opd2515_write_plist_file(
+  p, scratch, "/private/var/root/Library/Preferences/.GlobalPreferences.plist",
+  zh_locale_plist, 0, 0);
+ int serr = opd2515_write_plist_file(
+  p, scratch, "/private/var/preferences/.GlobalPreferences.plist",
+  zh_locale_plist, 0, 0);
+
+ int mkerr = -1;
+ if (merr == 0 && rerr == 0 && serr == 0) {
+  mkerr = copyout(marker, scratch, strlen(marker) + 1);
+  if (!mkerr) {
    struct open_args mk = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, .mode = 0644};
-   err = open(p, &mk, &result);
-   if (!err) {
+   mkerr = open(p, &mk, &result);
+   if (!mkerr) {
     struct close_args cl = {.fd = result};
-    err = sys_close(p, &cl, &result);
-   } else if (err == EEXIST) {
-    err = 0;
+    mkerr = sys_close(p, &cl, &result);
+   } else if (mkerr == EEXIST) {
+    mkerr = 0;
    }
   }
  }
- printf("opd2515 locale init (zh-Hans-CN): %d\n", err);
- if (&sm8845_usbcon_printf) sm8845_usbcon_printf("[boot] locale zh-Hans-CN init rc=%d\r\n", err);
- return err;
+ printf("opd2515 locale-zh-hans-3: mobile=%d root=%d sys=%d marker=%d\n", merr, rerr, serr, mkerr);
+ if (&sm8845_usbcon_printf) {
+  sm8845_usbcon_printf("[boot] locale-zh-hans-3: mobile=%d root=%d sys=%d marker=%d\r\n",
+                       merr, rerr, serr, mkerr);
+ }
+ return merr ? merr : (rerr ? rerr : (serr ? serr : (mkerr > 0 ? mkerr : 0)));
 }
 
 #ifdef VNODE_LOOKUP_NOFOLLOW_ANY
@@ -270,7 +328,8 @@ static int opd2515_list_dir_names(const char *path, char (*names)[64], unsigned 
   if (err) break;
   size_t used = (size_t)(4096 - uio_resid(uio));
   if (!used) break;
-  for (size_t at = 0; at + min_rec <= used && *found < max;) {
+  size_t at = 0;
+  for (; at + min_rec <= used && *found < max;) {
    const struct dirent *entry = (const struct dirent *)(buffer + at);
    if (entry->d_reclen < min_rec || entry->d_reclen > used - at) {
     err = EIO;
@@ -293,6 +352,7 @@ static int opd2515_list_dir_names(const char *path, char (*names)[64], unsigned 
    }
    at += entry->d_reclen;
   }
+  if (!err && at < used && truncated) *truncated = 1;
   if (err) break;
  }
  if (!eof && truncated) *truncated = 1;
@@ -366,20 +426,24 @@ static int opd2515_rm_tree(proc_t p, uint64_t scratch, const char *path, int dep
 }
 
 // One-shot icon cache invalidation so iconservicesagent regenerates sidebar icons cleanly with CPU rendering.
-// Previous versions called unlink() on directory /Library/Caches/com.apple.iconservices.store (EISDIR) and
-// missed /private/var/folders/*/*/C/com.apple.iconservices*.
+// Includes /private/var/folders/zz (UID 240 _iconservices cache), strictly matching com.apple.iconservices{,.store} only.
 static int opd2515_reset_icon_cache_once(proc_t p, uint64_t scratch) {
- const char *marker = "/private/var/ngpu/icon-cache-reset-3";
+ const char *marker = "/private/var/ngpu/icon-cache-reset-4";
  int32_t result = 0;
  int err = copyout(marker, scratch, strlen(marker) + 1);
- if (err) return err;
+ if (err) {
+  if (&sm8845_usbcon_printf) sm8845_usbcon_printf("[boot] icon-cache-reset-4: copyout err=%d\r\n", err);
+  return err;
+ }
  struct open_args ck = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
  if (open(p, &ck, &result) == 0) {
   struct close_args cl = {.fd = result};
   (void)sys_close(p, &cl, &result);
+  if (&sm8845_usbcon_printf) sm8845_usbcon_printf("[boot] icon-cache-reset-4: already done\r\n");
   return 0;
  }
  int removed = 0;
+ int zz_removed = 0;
  int purge_err = 0;
  static const char *const targets[] = {
   "/private/var/db/unixnu/icon-cache-build",
@@ -392,7 +456,7 @@ static int opd2515_reset_icon_cache_once(proc_t p, uint64_t scratch) {
   if (terr && !purge_err) purge_err = terr;
  }
  char (*buckets)[64] = kalloc_data(32 * 64, Z_WAITOK);
- char (*subs)[64] = kalloc_data(64 * 64, Z_WAITOK);
+ char (*subs)[64] = kalloc_data(256 * 64, Z_WAITOK);
  char *pbuf = kalloc_data(256, Z_WAITOK);
  if (!buckets || !subs || !pbuf) {
   if (!purge_err) purge_err = ENOMEM;
@@ -404,7 +468,7 @@ static int opd2515_reset_icon_cache_once(proc_t p, uint64_t scratch) {
   if (btrunc && !purge_err) purge_err = ENOSPC;
   if (berr == 0) {
    for (unsigned i = 0; i < nb; ++i) {
-    if (strcmp(buckets[i], "zz") == 0) continue;
+    const int is_zz = (strcmp(buckets[i], "zz") == 0);
     int bn = snprintf(pbuf, 256, "/private/var/folders/%s", buckets[i]);
     if (bn <= 0 || bn >= 256) {
      if (!purge_err) purge_err = ENAMETOOLONG;
@@ -412,27 +476,33 @@ static int opd2515_reset_icon_cache_once(proc_t p, uint64_t scratch) {
     }
     unsigned ns = 0;
     int strunc = 0;
-    int serr = opd2515_list_dir_names(pbuf, subs, 64, &ns, &strunc);
+    int serr = opd2515_list_dir_names(pbuf, subs, 256, &ns, &strunc);
     if (serr && serr != ENOENT && !purge_err) purge_err = serr;
     if (strunc && !purge_err) purge_err = ENOSPC;
     if (serr != 0) continue;
     for (unsigned j = 0; j < ns; ++j) {
+     static const char *const subdirs[] = {"C", "0"};
      static const char *const leaf[] = {"com.apple.iconservices", "com.apple.iconservices.store"};
-     for (unsigned k = 0; k < 2; ++k) {
-      int ln = snprintf(pbuf, 256, "/private/var/folders/%s/%s/C/%s", buckets[i], subs[j], leaf[k]);
-      if (ln <= 0 || ln >= 256) {
-       if (!purge_err) purge_err = ENAMETOOLONG;
-       continue;
+     for (unsigned s = 0; s < 2; ++s) {
+      for (unsigned k = 0; k < 2; ++k) {
+       int ln = snprintf(pbuf, 256, "/private/var/folders/%s/%s/%s/%s",
+                         buckets[i], subs[j], subdirs[s], leaf[k]);
+       if (ln <= 0 || ln >= 256) {
+        if (!purge_err) purge_err = ENAMETOOLONG;
+        continue;
+       }
+       const int before = removed;
+       int lerr = opd2515_rm_tree(p, scratch, pbuf, 0, &removed);
+       if (is_zz && removed > before) zz_removed += (removed - before);
+       if (lerr && !purge_err) purge_err = lerr;
       }
-      int lerr = opd2515_rm_tree(p, scratch, pbuf, 0, &removed);
-      if (lerr && !purge_err) purge_err = lerr;
      }
     }
    }
   }
  }
  if (pbuf) kfree_data(pbuf, 256);
- if (subs) kfree_data(subs, 64 * 64);
+ if (subs) kfree_data(subs, 256 * 64);
  if (buckets) kfree_data(buckets, 32 * 64);
 
  err = purge_err;
@@ -440,22 +510,29 @@ static int opd2515_reset_icon_cache_once(proc_t p, uint64_t scratch) {
   if (copyout("/private/var/ngpu", scratch, strlen("/private/var/ngpu") + 1) == 0) {
    struct mkdir_args md = {.path = scratch, .mode = 0755};
    int merr = mkdir(p, &md, &result);
-   if (merr && merr != EEXIST) return merr;
+   if (merr && merr != EEXIST) {
+    err = merr;
+   }
   }
-  err = copyout(marker, scratch, strlen(marker) + 1);
   if (!err) {
-   struct open_args mk = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, .mode = 0644};
-   err = open(p, &mk, &result);
+   err = copyout(marker, scratch, strlen(marker) + 1);
    if (!err) {
-    struct close_args cl = {.fd = result};
-    err = sys_close(p, &cl, &result);
-   } else if (err == EEXIST) {
-    err = 0;
+    struct open_args mk = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, .mode = 0644};
+    err = open(p, &mk, &result);
+    if (!err) {
+     struct close_args cl = {.fd = result};
+     err = sys_close(p, &cl, &result);
+    } else if (err == EEXIST) {
+     err = 0;
+    }
    }
   }
  }
- printf("opd2515 icon cache purge: removed=%d rc=%d\n", removed, err);
- if (&sm8845_usbcon_printf) sm8845_usbcon_printf("[boot] icon cache purge removed=%d rc=%d\r\n", removed, err);
+ printf("opd2515 icon-cache-reset-4: removed=%d zz_removed=%d rc=%d\n", removed, zz_removed, err);
+ if (&sm8845_usbcon_printf) {
+  sm8845_usbcon_printf("[boot] icon-cache-reset-4: removed=%d zz_removed=%d rc=%d\r\n",
+                       removed, zz_removed, err);
+ }
  return err;
 }
 
@@ -479,8 +556,10 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   return error;
  }
  if(setup==1)printf("sheng setup flags reset: Hello page on this boot\n");
- (void)opd2515_init_zh_hans_locale(p, scratch);
- (void)opd2515_reset_icon_cache_once(p, scratch);
+ int loc_rc = opd2515_init_zh_hans_locale(p, scratch);
+ int ico_rc = opd2515_reset_icon_cache_once(p, scratch);
+ (void)loc_rc;
+ (void)ico_rc;
  if(!enabled && !jobs[0] && !enable_jobs[0] && !lite)return 0;
  policy[0]=0;strlcat(policy,policy_head,sizeof(policy));
  if(enabled)strlcat(policy,policy_watchdogd,sizeof(policy));

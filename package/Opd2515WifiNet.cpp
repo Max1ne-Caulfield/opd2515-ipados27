@@ -64,6 +64,7 @@ struct WifiNetState {
     volatile bool enterpriseAssocAccepted = false;
     uint32_t expectedJoinGen = 0u;
     volatile uint32_t scanning = 0u;
+    bool cachedScanOnly = false;
     uint64_t scanStartMs = 0u;
     int32_t assocResult = kAssocPending;
     uint32_t scanCursor = 0u;
@@ -246,6 +247,7 @@ void finishScan(bool cacheUpdated, bool delayed, uint32_t ticket) {
         return;
     }
     __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
+    gNet.cachedScanOnly = false;
     gNet.scanStartMs = 0u;
     gNet.scanCursor = 0u;
     const bool publish = cacheUpdated && gNet.recovery.acceptsRequests(gNet.power);
@@ -600,12 +602,26 @@ void disconnectUser() {
     const bool entAccepted = __atomic_exchange_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_ACQ_REL);
     gNet.expectedJoinGen = 0u;
     __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
+    gNet.cachedScanOnly = false;
     gNet.scanStartMs = 0u;
     gNet.linkSuppressed = true;
     gNet.assocResult = kAssocFailed;
     opd2515_wifi_req_disconnect();
     postLinkDown(false, 0);
     if (pending && !entAccepted) postAssocResult();
+}
+
+int freshBssCountLocked(uint64_t nowMsVal, const Opd2515WifiStatus &st) {
+    const int count = opd2515_wifi_bss_count();
+    int fresh = 0;
+    for (int i = 0; i < count; ++i) {
+        if (!opd2515_wifi_bss_get(i, &gNet.bssTmp)) break;
+        if (bssIsFresh(nowMsVal, gNet.bssTmp) ||
+            (isCurrentBss(gNet.bssTmp, st) && !bssNeedsRevalidation(gNet.bssTmp))) {
+            ++fresh;
+        }
+    }
+    return fresh;
 }
 
 int handleApple80211(bool isSet, Apple80211Req &rq) {
@@ -721,23 +737,25 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
                 nFreqs = parseScanFrequencies(outp->raw, want, kScanMultChanCountOff, kScanMultChansOff, gNet.scanFreqsTmp);
             }
             gNet.ioctlScanLogCnt++;
-            sm8845_usbcon_printf("[wifi-net] airportd SET scan type=%d scanType=%u ssidLen=%u named=%u wc=%u nFreqs=%u (#%u, bss=%d)\r\n",
+            const uint64_t now = nowMs();
+            const int bssCnt = opd2515_wifi_bss_count();
+            const int freshCnt = freshBssCountLocked(now, st);
+            sm8845_usbcon_printf("[wifi-net] airportd SET scan type=%d scanType=%u ssidLen=%u named=%u wc=%u nFreqs=%u (#%u, bss=%d fresh=%d)\r\n",
                                  type, scanType, ssidLen, nNamed, scanWildcard ? 1u : 0u, nFreqs,
-                                 gNet.ioctlScanLogCnt, opd2515_wifi_bss_count());
-            int bssCnt = opd2515_wifi_bss_count();
+                                 gNet.ioctlScanLogCnt, bssCnt, freshCnt);
             opd_wifi_fault_note(WF_REQUEST, gNet.ioctlScanLogCnt, scanType, nFreqs, bssCnt);
-            if (scanType == kScanTypeCached && bssCnt > 0) {
-                opd_wifi_fault_note(WF_CACHE_HIT, gNet.ioctlScanLogCnt);
-                gNet.scanCursor = 0u;
-                rc = 0;
-                break;
-            }
-            // Coalesce concurrent scan requests while an on-air scan is already running (with 15s watchdog)
-            uint64_t now = nowMs();
+            // Coalesce concurrent scan requests while an on-air scan is already running (with 15s watchdog).
+            // A pending cached-only timer must never block a real or targeted on-air scan.
             if (__atomic_load_n(&gNet.scanning, __ATOMIC_ACQUIRE) != 0u) {
-                if (opd_scan_guard_expired(1u, gNet.scanStartMs, now, 15000ULL)) {
+                if (gNet.cachedScanOnly && scanType != kScanTypeCached) {
+                    gNet.recovery.invalidateCached();
+                    gNet.cachedScanOnly = false;
+                    __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
+                    gNet.scanStartMs = 0u;
+                } else if (opd_scan_guard_expired(1u, gNet.scanStartMs, now, 15000ULL)) {
                     sm8845_usbcon_printf("[wifi-net] WARNING: scan guard timed out after %llu ms, clearing\r\n",
                                          static_cast<unsigned long long>(now - gNet.scanStartMs));
+                    gNet.cachedScanOnly = false;
                     __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
                     gNet.scanStartMs = 0u;
                 } else {
@@ -747,10 +765,29 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
                     break;
                 }
             }
+            if (scanType == kScanTypeCached && freshCnt > 0) {
+                opd_wifi_fault_note(WF_CACHE_HIT, gNet.ioctlScanLogCnt);
+                if (!gNet.cachedScanCall) gNet.cachedScanCall = thread_call_allocate(cachedScanDoneCb, nullptr);
+                if (gNet.cachedScanCall) {
+                    __atomic_store_n(&gNet.scanning, 1u, __ATOMIC_RELEASE);
+                    gNet.cachedScanOnly = true;
+                    gNet.scanStartMs = now;
+                    gNet.scanCursor = 0u;
+                    uint64_t dl = 0;
+                    clock_interval_to_deadline(50, kMillisecondScale, &dl);
+                    const uintptr_t ticket = gNet.recovery.scheduleCached();
+                    thread_call_enter1_delayed(gNet.cachedScanCall, reinterpret_cast<thread_call_param_t>(ticket), dl);
+                } else {
+                    gNet.scanCursor = 0u;
+                    postEvent(kEvScanDone, nullptr, 0u);
+                }
+                rc = 0;
+                break;
+            }
             const bool targetedScan = (nNamed > 0u) || (nFreqs > 0u && nFreqs <= 3u);
             bool joining = (st.state >= OPD_STA_AUTH && st.state < OPD_STA_UP);
             bool freshLink = (st.state == OPD_STA_UP && gNet.linkUpMs && (now - gNet.linkUpMs) < 15000ULL && !targetedScan);
-            bool recentScan = st.state == OPD_STA_UP && bssCnt > 0 && !targetedScan &&
+            bool recentScan = st.state == OPD_STA_UP && freshCnt > 0 && !targetedScan &&
                               opd2515_wifi_scan_covers(gNet.scanFreqsTmp, nFreqs, now);
             if (joining || freshLink || recentScan) {
                 opd_wifi_fault_note(joining ? WF_JOIN_GUARD : freshLink ? WF_FRESH_LINK_GUARD : WF_COVERAGE_HIT,

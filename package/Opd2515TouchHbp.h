@@ -405,6 +405,24 @@ inline void hbpApplyMaskedCmr(HbpEngineState &st, int32_t *delta, uint32_t rows,
 
 // Stage B: Per-contact local hysteresis + 3x3 local maxima + saddle-prominence merge
 // + steepest-ascent watershed segmentation (replaces legacy 7x7 greedy box suppression).
+inline int32_t hbpMapEdgeAxis(int32_t val, int32_t maxVal) {
+    constexpr int32_t kEdgeZone = 110;
+    constexpr int32_t kGainNum  = 161;
+    constexpr int32_t kGainDen  = 100;
+    if (val < kEdgeZone) {
+        int32_t m = (kGainNum * (kEdgeZone - val)) / kGainDen;
+        if (m > kEdgeZone) m = kEdgeZone;
+        return kEdgeZone - m;
+    }
+    const int32_t edgeStart = maxVal - kEdgeZone;
+    if (val > edgeStart) {
+        int32_t m = (kGainNum * (val - edgeStart)) / kGainDen;
+        if (m > kEdgeZone) m = kEdgeZone;
+        return edgeStart + m;
+    }
+    return val;
+}
+
 inline void hbpSegmentBlobs(HbpEngineState &st, const int32_t *posDelta, uint32_t rows, uint32_t cols) {
     const uint32_t n = rows * cols;
     const int32_t thresh = st.cfg.thresh > 10 ? st.cfg.thresh : 120;
@@ -708,6 +726,8 @@ inline void hbpSegmentBlobs(HbpEngineState &st, const int32_t *posDelta, uint32_
         if (py < 0) py = 0; else if (py > kPanelMaxY) py = kPanelMaxY;
         if (st.cfg.flipX) px = kPanelMaxX - px;
         if (st.cfg.flipY) py = kPanelMaxY - py;
+        px = hbpMapEdgeAxis(px, kPanelMaxX);
+        py = hbpMapEdgeAxis(py, kPanelMaxY);
         b.px = px;
         b.py = py;
 
@@ -717,7 +737,13 @@ inline void hbpSegmentBlobs(HbpEngineState &st, const int32_t *posDelta, uint32_
             const bool hugeArea = (static_cast<int32_t>(b.areaTaxels) >= st.cfg.palmAreaTaxels);
             const bool wideBoth = (static_cast<int32_t>(b.spanR) >= st.cfg.palmSpanMin &&
                                    static_cast<int32_t>(b.spanC) >= st.cfg.palmSpanMin);
-            const bool edgeLong = b.touchesBorder &&
+#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
+            const bool compactEdgeSwipe = b.touchesBorder && (b.areaTaxels <= 28u) && (b.major01Mm < 190);
+#else
+            const bool compactEdgeSwipe = false;
+#endif
+            const bool edgeLong = !compactEdgeSwipe &&
+                                  b.touchesBorder &&
                                   (static_cast<int32_t>(maxSpan) >= st.cfg.palmEdgeSpanMin) &&
                                   (static_cast<int32_t>(b.areaTaxels) >= st.cfg.palmEdgeAreaMin) &&
                                   (b.elongatedAlongBorder || b.aspectQ8 >= 430); // aspect >= 1.68
@@ -1027,7 +1053,8 @@ inline void processHbpFrame(
         const bool clearMultiTaxelFinger = (bl.peakVal >= (st.cfg.thresh * 115) / 100) &&
                                            (bl.areaTaxels >= 3u) &&
                                            (bl.sumW >= st.cfg.thresh * 4);
-        if (bl.peakVal >= highSnrThresh || clearMultiTaxelFinger) {
+        const bool borderTouchDown = bl.touchesBorder && (bl.peakVal >= st.cfg.thresh);
+        if (bl.peakVal >= highSnrThresh || clearMultiTaxelFinger || borderTouchDown) {
             sl.stableFrames = 2u;
         } else if (sl.stableFrames < 2u) {
             sl.stableFrames++;

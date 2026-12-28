@@ -75,6 +75,8 @@ volatile uint32_t gBadFrames  = 0u;
 
 uint64_t gTicksPerFrameQ32 = 0;
 int16_t  gPeriodBuf[kPeriodFrames * SHENG_AUDIO_OUT_CHANNELS]; // BSS, keeps thread stack < 512 B
+static_assert(sizeof(gPeriodBuf) == kPeriodFrames * SHENG_AUDIO_OUT_CHANNELS * sizeof(int16_t),
+              "gPeriodBuf size mismatch");
 
 uint64_t framesNow() {
     if (!gCtrl || !gTicksPerFrameQ32) return 0ULL;
@@ -150,7 +152,8 @@ void audioPumpThread(void *, wait_result_t) {
                     gOutRing[2u * idx + 1u] = 0;
                 }
                 if (copyN < kPeriodFrames) {
-                    memset(&gPeriodBuf[2u * copyN], 0, (kPeriodFrames - copyN) * 2u * sizeof(int32_t));
+                    memset(&gPeriodBuf[2u * copyN], 0,
+                           (kPeriodFrames - copyN) * SHENG_AUDIO_OUT_CHANNELS * sizeof(gPeriodBuf[0]));
                 }
             } else {
                 memset(gPeriodBuf, 0, sizeof(gPeriodBuf));

@@ -17,6 +17,8 @@ extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidI
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *native_hid_sensor_allocate(void);
+extern "C" IOService *native_hid_power_key_allocate(void);
+extern "C" void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 volatile uint32_t native_hid_stage,native_hid_resource_found;
@@ -150,7 +152,7 @@ static void digitizerPairGuard(void *context,wait_result_t) {
     unsigned stopAt=180000;
     for(unsigned ms=0;ms<stopAt;ms+=2) {
         if(IORegistryEntry *driver=findEventDriver(device,4)) {
-            if(device->getProperty("Built-In") && !hasDigitizerPair(driver)) {
+            if(device->getProperty("Opd2515Digitizer") && device->getProperty("Built-In") && !hasDigitizerPair(driver)) {
                 publishDigitizer(driver);
                 IOLog("[hid] digitizer usage pair published at +%u ms\n",ms);
             }
@@ -171,7 +173,8 @@ __attribute__((noinline)) void native_hid_live_checkpoint(IOService *device) {
         // iPadOS 27: the event service is the kernel side of a DriverKit driver, which publishes its own usage pair (1,6) after it
         // starts, later than the first check here; a pair read back as anything but (0x0d,4) is therefore published again.
         static IORegistryEntry *publishedFor;
-        if(device->getProperty("Built-In") && (publishedFor!=driver || !hasDigitizerPair(driver))) {
+        if(device->getProperty("Opd2515Digitizer") && device->getProperty("Built-In") &&
+           (publishedFor!=driver || !hasDigitizerPair(driver))) {
             publishedFor=driver;
             publishDigitizer(driver);
         }
@@ -235,24 +238,39 @@ void native_hid_input_probe(void) {
                         if(attached)device->detach(resource);
                         OSSafeReleaseNULL(device);native_hid_input_object=0;
                     }
-                    if(started) {
-                        thread_t guard=nullptr;
-                        if(kernel_thread_start(digitizerPairGuard,device,&guard)==KERN_SUCCESS)thread_deallocate(guard);
-                    }
                     unsigned touchHid=0;
                     unsigned split=0;
+                    PE_parse_boot_argn("touch-hid",&touchHid,sizeof(touchHid));
                     PE_parse_boot_argn("touch-split",&split,sizeof(split));
-                    if(started && split==1 && PE_parse_boot_argn("touch-hid",&touchHid,sizeof(touchHid)) && touchHid==1) {
+                    bool powerKeyStarted=false;
+                    bool touchStarted=false;
+                    bool sensorStarted=false;
+                    if(started) {
+                        // Dedicated Consumer Control (0x0C/0x01) device for Power/Volume buttons (bypasses DriverKit swallowing).
+                        IOService *powerKey=native_hid_power_key_allocate();
+                        powerKeyStarted=powerKey && powerKey->metaCast("IOHIDDevice") && powerKey->init() && powerKey->attach(resource) && powerKey->start(resource);
+                        if(!powerKeyStarted && powerKey){powerKey->detach(resource);OSSafeReleaseNULL(powerKey);}
+                    }
+                    if(started && split==1 && touchHid==1) {
                         // Separate digitizer service (primary usage Digitizer/Touch Screen, Built-In).
                         IOService *touch=native_hid_touch_allocate();
-                        bool touchStarted=touch && touch->metaCast("IOHIDDevice") && touch->init() && touch->attach(resource) && touch->start(resource);
+                        touchStarted=touch && touch->metaCast("IOHIDDevice") && touch->init() && touch->attach(resource) && touch->start(resource);
                         if(!touchStarted && touch){touch->detach(resource);OSSafeReleaseNULL(touch);}
+                        if(touchStarted) {
+                            thread_t guard=nullptr;
+                            if(kernel_thread_start(digitizerPairGuard,touch,&guard)==KERN_SUCCESS)thread_deallocate(guard);
+                        }
+                    } else if(started && touchHid==1) {
+                        thread_t guard=nullptr;
+                        if(kernel_thread_start(digitizerPairGuard,device,&guard)==KERN_SUCCESS)thread_deallocate(guard);
                     }
                     if(started) {
                         // Dedicated motion-sensor IOHIDDevice (PrimaryUsagePage=0x20, PrimaryUsage=0x73, never overwritten by digitizerPairGuard).
                         IOService *sensor=native_hid_sensor_allocate();
-                        bool sensorStarted=sensor && sensor->metaCast("IOHIDDevice") && sensor->init() && sensor->attach(resource) && sensor->start(resource);
+                        sensorStarted=sensor && sensor->metaCast("IOHIDDevice") && sensor->init() && sensor->attach(resource) && sensor->start(resource);
                         if(!sensorStarted && sensor){sensor->detach(resource);OSSafeReleaseNULL(sensor);}
+                        sm8845_usbcon_printf("[hid] devices started: main=1 pwrKey=%d touchSplit=%u touch=%d sensor=%d\r\n",
+                            powerKeyStarted?1:0,split,touchStarted?1:0,sensorStarted?1:0);
                     }
                     // The offline devices live for this bounded boot. Its
                     // service attachment and timer remain genuine live objects.
