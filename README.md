@@ -73,19 +73,7 @@ Clean-room open-source **UniXNU Format-2** device repository for booting native 
 
 ## Repository Layout
 
-```
-opd2515-ipados27/
-├── arch/arm64/boot/dts/qcom/    # SM8845P device tree (opd2515.dts)
-├── drivers/                     # Clean-room IOKit / kernel drivers
-│   ├── gpu/                     # KGSL / Adreno 840 AGX shim
-│   ├── net/wireless/ath12k/     # QCA6698 Wi-Fi 7 + AWDL
-│   ├── input/touchscreen/       # Goodix GT9916
-│   └── media/                   # Camera ISP (camss)
-├── firmware/                    # Firmware loading scripts (no blobs)
-├── tools/                       # Build, flash, dual-boot utilities
-├── docs/                        # Bring-up notes, hardware references
-└── README.md
-```
+<pre>opd2515-ipados27/<br>├── arch/arm64/boot/dts/qcom/&nbsp;&nbsp;&nbsp;&nbsp;# SM8845P device tree (opd2515.dts)<br>├── drivers/&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;# Clean-room IOKit / kernel drivers<br>│&nbsp;&nbsp;&nbsp;├── gpu/&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;# KGSL / Adreno 840 AGX shim<br>│&nbsp;&nbsp;&nbsp;├── net/wireless/ath12k/&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;# QCA6698 Wi-Fi 7 + AWDL<br>│&nbsp;&nbsp;&nbsp;├── input/touchscreen/&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;# Goodix GT9916<br>│&nbsp;&nbsp;&nbsp;└── media/&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;# Camera ISP (camss)<br>├── firmware/&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;# Firmware loading scripts (no blobs)<br>├── tools/&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;# Build, flash, dual-boot utilities<br>├── docs/&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;# Bring-up notes, hardware references<br>└── README.md</pre>
 
 ---
 
@@ -97,17 +85,7 @@ opd2515-ipados27/
 - **Device**: OPPO Pad Mini (`OPD2515`) with unlocked bootloader
 - **Apple IPSW**: iPadOS 27.0.1 (`24A446`) — user-supplied, not included
 
-```bash
-# Clone
- git clone https://github.com/Max1ne-Caulfield/opd2515-ipados27.git
-cd opd2515-ipados27
-
-# Build kernel + boot image
-./tools/build.sh --device opd2515 --format2
-
-# Flash (non-destructive, dual-boot)
-./tools/flash.sh --dual-boot
-```
+<pre># Clone<br>git clone https://github.com/Max1ne-Caulfield/opd2515-ipados27.git<br>cd opd2515-ipados27<br><br># Build kernel + boot image<br>./tools/build.sh --device opd2515 --format2<br><br># Flash (non-destructive, dual-boot)<br>./tools/flash.sh --dual-boot</pre>
 
 ---
 
