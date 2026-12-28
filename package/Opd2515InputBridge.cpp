@@ -51,6 +51,7 @@ void opd2515_backlight_set_screen_off(int off);
 void opd2515_backlight_prepare_wake_pct(void);
 void opd2515_backlight_request_lock_fade(void);
 int  opd2515_backlight27_is_active(void);
+int  opd2515_backlight27_ui_lit(void);
 bool opd2515_dpu_panel_transition(bool sleepIn, uint64_t epoch);
 void opd2515_sensors_set_sleep(int sleep);
 void opd2515_penchg_set_screen_on(int on);
@@ -123,6 +124,10 @@ volatile uint32_t gTouchWakeBusy = 0;
 thread_call_t     gAsyncWakeCall = nullptr;
 thread_call_t     gLockFallbackCall = nullptr;
 thread_call_t     gAudioSleepDelayCall = nullptr;
+// lock-fallback=1 restores the kernel-side blank 650 ms after a tap. Off by default: it turns the panel
+// off behind SpringBoard's back, and every later tap then toggles the two in opposite directions.
+uint32_t          gLockFallbackEnabled = 0u;
+volatile uint32_t gPowerPressSeq = 0u;  // physical Power presses seen by the button thread
 volatile uint64_t gLockFallbackEpoch = 0ULL;
 volatile uint32_t gLockFallbackGen = 0u;
 volatile uint64_t gAudioSleepEpoch = 0ULL;
@@ -510,6 +515,7 @@ void spmiButtonPollThread(void *, wait_result_t) {
         }
         const uint64_t now = mach_absolute_time();
         if ((mask & 2u) && !(prevMask & 2u)) {
+            __atomic_add_fetch(&gPowerPressSeq, 1u, __ATOMIC_ACQ_REL);
             // Invalidate any pending lock fallback from a previous Power tap.
             __atomic_add_fetch(&gLockFallbackGen, 1u, __ATOMIC_ACQ_REL);
             if (gLockFallbackCall) (void)thread_call_cancel(gLockFallbackCall);
@@ -563,7 +569,7 @@ void spmiButtonPollThread(void *, wait_result_t) {
                 } else if (!longPress && !hadChord) {
                     if (!opd2515_backlight27_is_active()) {
                         applyScreenOffState(opd2515_buttons_is_screen_off() == 0, "btn");
-                    } else if (opd2515_buttons_is_screen_off() == 0 && gLockFallbackCall) {
+                    } else if (gLockFallbackEnabled != 0u && opd2515_buttons_is_screen_off() == 0 && gLockFallbackCall) {
                         // SpringBoard usually locks via CoreBrightness in 80-250 ms.
                         // If it drops a quick press, trigger the fade cleanly after 650 ms.
                         const uint32_t gen = __atomic_add_fetch(&gLockFallbackGen, 1u, __ATOMIC_ACQ_REL);
@@ -709,7 +715,12 @@ void opd2515_buttons_wake_by_touch(void) {
         return;
     }
     if (__atomic_exchange_n(&gTouchWakeBusy, 1u, __ATOMIC_ACQ_REL) != 0u) return;
-    if (applyScreenOffStateChecked(false, "touch-wake") == 1) {
+    const uint32_t pressSeq = __atomic_load_n(&gPowerPressSeq, __ATOMIC_ACQUIRE);
+    // The Power pulse is a toggle. Skip it when SpringBoard is already awake, or when the user pressed the
+    // real key while the panel was coming up: that press has woken it and a second one would lock it again.
+    if (applyScreenOffStateChecked(false, "touch-wake") == 1 &&
+        opd2515_backlight27_ui_lit() == 0 &&
+        __atomic_load_n(&gPowerPressSeq, __ATOMIC_ACQUIRE) == pressSeq) {
         __atomic_store_n(&gSynthPowerPulseReq, 1u, __ATOMIC_RELEASE);
         __atomic_add_fetch(&gKeySeq, 1u, __ATOMIC_ACQ_REL);
         thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gKeySeq)));
@@ -855,6 +866,10 @@ void opd2515_input_bridge_start(void) {
     if (!gAsyncWakeCall) gAsyncWakeCall = thread_call_allocate(asyncWakeWork, nullptr);
     if (!gLockFallbackCall) gLockFallbackCall = thread_call_allocate(lockFallbackWork, nullptr);
     if (!gAudioSleepDelayCall) gAudioSleepDelayCall = thread_call_allocate(audioSleepDelayWork, nullptr);
+    unsigned lockFallback = 0u;
+    (void)PE_parse_boot_argn("lock-fallback", &lockFallback, sizeof(lockFallback));
+    gLockFallbackEnabled = lockFallback ? 1u : 0u;
+    sm8845_usbcon_printf("[btn27] lockwake-fix-1 active, lock-fallback=%u\r\n", gLockFallbackEnabled);
     unsigned dynvol = 1u;
     (void)PE_parse_boot_argn("opd-dynvol", &dynvol, sizeof(dynvol));
     __atomic_store_n(&gDynamicVol, dynvol ? 1u : 0u, __ATOMIC_RELEASE);

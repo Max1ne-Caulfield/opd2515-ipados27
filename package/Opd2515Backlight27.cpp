@@ -26,6 +26,7 @@ void opd2515_backlight_set_screen_off(int off);
 void opd2515_backlight_prepare_wake_pct(void);
 void opd2515_backlight_request_lock_fade(void);
 int opd2515_backlight27_is_active(void);
+int opd2515_backlight27_ui_lit(void);
 uint32_t opd2515_backlight27_requests(void);
 void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern volatile uint32_t native_legacy_panel_off;
@@ -45,9 +46,16 @@ uint64_t gPendingDropAbs = 0;
 uint64_t gWakeIgnoreDimUntil = 0;
 uint32_t gRequests = 0;
 uint64_t gManualOffUntil = 0;
+// Last CoreBrightness request was non-zero, i.e. SpringBoard believes the screen is lit.
+volatile uint32_t gUiLit = 1;
+// A pct==0 request seen inside the post-wake ignore window. It is re-checked, never dropped:
+// a real lock in that window otherwise leaves the panel on with SpringBoard drawing black.
+bool gBlankDeferred = false;
+thread_call_t gBlankRecheckCall;
 
 constexpr uint64_t kSteadyDropNs = 1500000000ULL;
 constexpr uint64_t kWakeIgnoreDimNs = 450000000ULL;
+constexpr uint32_t kBlankRecheckMs = 1000u;
 
 void maybePromotePendingDropLocked(uint64_t now) {
     if (gPendingDropPct <= 0 || gPendingDropAbs == 0ULL || now < gPendingDropAbs) return;
@@ -133,6 +141,22 @@ void screenTransitionWork(thread_call_param_t, thread_call_param_t) {
 
 void scheduleScreenStateLocked(int wantOff) {
     gPendingOff = wantOff ? 1 : 0;
+}
+
+// Runs kBlankRecheckMs after a deferred blank. Any later non-zero request or screen transition has
+// cleared the flag, so a flag still set means SpringBoard really is asleep.
+void blankRecheckWork(thread_call_param_t, thread_call_param_t) {
+    bool enterWork = false;
+    IOLockLock(gLock);
+    if (gBlankDeferred) {
+        gBlankDeferred = false;
+        if (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0u && gPendingOff != 1 && !gFadeInProgress) {
+            scheduleScreenStateLocked(1);
+            enterWork = true;
+        }
+    }
+    IOLockUnlock(gLock);
+    if (enterWork && gScreenCall) thread_call_enter(gScreenCall);
 }
 constexpr uint32_t kCurve[] = {
     0, 30u<<16, 36u<<16, 44u<<16, 54u<<16, 66u<<16, 80u<<16, 98u<<16, 120u<<16,
@@ -230,10 +254,18 @@ public:
         if (pct == 0) {
             const uint32_t offNow = __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE);
             if (!offNow && now < gWakeIgnoreDimUntil) {
-                // Ignore CoreBrightness delayed pct==0 blanking immediately after wake.
+                // Possibly a stale pct==0 from before the wake: do not blank now, look again later.
+                __atomic_store_n(&gUiLit, 0u, __ATOMIC_RELEASE);
+                if (!gBlankDeferred && gBlankRecheckCall) {
+                    gBlankDeferred = true;
+                    uint64_t deadline = 0;
+                    clock_interval_to_deadline(kBlankRecheckMs, NSEC_PER_MSEC, &deadline);
+                    (void)thread_call_enter_delayed(gBlankRecheckCall, deadline);
+                }
                 IOLockUnlock(gLock);
                 return kIOReturnSuccess;
             }
+            __atomic_store_n(&gUiLit, 0u, __ATOMIC_RELEASE);
             if (offNow == 0u || gPendingOff == 0) {
                 scheduleScreenStateLocked(1);
                 enterWork = true;
@@ -246,6 +278,8 @@ public:
                     IOLockUnlock(gLock);
                     return kIOReturnSuccess;
                 }
+                __atomic_store_n(&gUiLit, 1u, __ATOMIC_RELEASE);
+                gBlankDeferred = false;
                 trackSteadyPctLocked(pct, now);
                 if (off || gPendingOff == 1 || gFadeInProgress) {
                     gManualOffUntil = 0;
@@ -323,6 +357,7 @@ extern "C" void opd2515_backlight_set_screen_off(int off) {
     if (!gLock) return;
     const uint64_t now = mach_absolute_time();
     IOLockLock(gLock);
+    gBlankDeferred = false;
     // Direct screen transition supersedes any stale queued opposite request.
     if (gPendingOff == (off ? 0 : 1)) {
         gPendingOff = -1;
@@ -359,12 +394,17 @@ extern "C" int opd2515_backlight27_is_active(void) {
     return __atomic_load_n(&gService, __ATOMIC_ACQUIRE) != nullptr ? 1 : 0;
 }
 
+extern "C" int opd2515_backlight27_ui_lit(void) {
+    return __atomic_load_n(&gUiLit, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
 extern "C" void opd2515_backlight27_probe(void) {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("backlight", &enabled, sizeof(enabled)) || !enabled || gLock) return;
     gLock = IOLockAlloc();
     if (!gLock) return;
     if (!gScreenCall) gScreenCall = thread_call_allocate(screenTransitionWork, nullptr);
+    if (!gBlankRecheckCall) gBlankRecheckCall = thread_call_allocate(blankRecheckWork, nullptr);
     const int cur = opd2515_dpu_get_backlight_pct();
     gLastPct = cur > 0 ? cur : 55;
     gSteadyPct = gLastPct > 15 ? gLastPct : 55;
