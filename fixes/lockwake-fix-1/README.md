@@ -1,6 +1,6 @@
 # lockwake-fix-1：短按电源键“亮一下又灭”
 
-**状态：** 已编入 v2 内核，静态检查通过，**尚未在真机验证**。
+**状态：** 已被 [lockwake-fix-2](../lockwake-fix-2/README.md) 取代，**不要单独刷入**。只有这一版时，约 9% 的随机操作仍会让屏幕状态错乱。
 
 ## 根因
 
@@ -21,7 +21,7 @@
 ## 文件
 
 - `lockwake-fix-1.patch`：基于 `aaa7fc0` 之后的本地工作树，**不能直接用于 `main`**。合入 v2 源码时有两处上下文需要手工调整，逻辑不变。
-- `simulator/`：在电脑上用虚拟时钟运行真实的 `Opd2515InputBridge.cpp` 和 `Opd2515Backlight27.cpp`。
+- [`../simulator/`](../simulator/)：在电脑上用虚拟时钟运行真实的 `Opd2515InputBridge.cpp` 和 `Opd2515Backlight27.cpp`。
 
   ```sh
   python3 prep.py <源码的 package 目录> <输出目录>
