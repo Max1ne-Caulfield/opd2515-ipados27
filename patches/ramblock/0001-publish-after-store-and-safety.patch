@@ -1,0 +1,96 @@
+diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -2,6 +2,7 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/storage/IOBlockStorageDevice.h>
+ #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
++#include <IOKit/storage/IOStorageProtocolCharacteristics.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSDictionary.h>
+@@ -211,12 +212,16 @@
+   // asks for Setup (BootWatchdogPolicy.c). It is the only way the store is made anew: a store of another seed, a blank or a damaged one
+   // is kept as it is on any other boot.
+   static bool discardRequested() { uint32_t v = 0; return PE_parse_boot_argn("data-reset", &v, sizeof v) && (v == 1 || v == 2); }
+-  void attachStore() {
+-    if (!gate) return;
++  bool attachStore() {
++    if (!gate) return false;
+     IOLockLock(gate);
+-    if (storeAttached) { IOLockUnlock(gate); return; }
+-    storeAttached = true;
+     unsigned mode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
++    if (storeAttached) {
++      const bool refuse = isBig && mode == 2 && !direct;
++      IOLockUnlock(gate);
++      return !refuse;
++    }
++    if (mode && (sparse.pages || isBig)) storeAttached = true;
+     if (mode && (sparse.pages || isBig) && &native_ufs_store_open && &native_ufs_store_read && &native_ufs_store_write &&
+         &native_ufs_store_sync && &native_ufs_store_gpt_check) {
+       uint64_t pages = (isBig ? big.bytes : sparse.bytes) / 4096, first = 0;
+@@ -308,7 +313,13 @@
+         native_data_persist_gpt_after = native_ufs_store_gpt_check();
+       }
+     }
++    if (isBig && mode == 2 && !direct) {
++      IOLog("NativeRamBlock: refusing to publish an unbound p16 seed disk (persist mode 2)\n");
++      IOLockUnlock(gate);
++      return false;
++    }
+     IOLockUnlock(gate);
++    return true;
+   }
+ 
+   bool available() const { return online && (memory || sparse.pages || isBig) && capacity; }
+@@ -338,6 +349,7 @@
+   IOReturn reportWriteProtection(bool *value) override { *value = false; return kIOReturnSuccess; }
+   IOReturn doSynchronizeCache() override {
+     if (!online) return kIOReturnNotReady;
++    if (__atomic_load_n(&directFailed, __ATOMIC_ACQUIRE)) return kIOReturnIOError;
+     // Write through: every changed page is on the medium, with its bitmap bit, before its write completed (PersistOverlay.h).
+     if (!writeBack) return kIOReturnSuccess;
+     // Write back: the pages written so far, then their bitmap blocks. Barrier and full requests are both served as a full flush.
+@@ -428,6 +440,20 @@
+   }
+   OSSafeReleaseNULL(medium);
+   OSSafeReleaseNULL(characteristics);
++  if (!attachStore()) return false;
++  {
++    OSDictionary *protocol = OSDictionary::withCapacity(2);
++    OSString *fabric = OSString::withCString("Apple Fabric");
++    OSString *internal = OSString::withCString(kIOPropertyInternalKey);
++    if (protocol && fabric && internal &&
++        protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, fabric) &&
++        protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, internal)) {
++      setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
++    }
++    OSSafeReleaseNULL(internal);
++    OSSafeReleaseNULL(fabric);
++    OSSafeReleaseNULL(protocol);
++  }
+   online = true;
+   native_ram_block_ready = 1;
+   registerService();
+@@ -667,7 +693,6 @@
+     for (IOService *provider = media; provider && depth++ < 64; provider = provider->getProvider()) {
+       NativeRamBlock *ram = OSDynamicCast(NativeRamBlock, provider);
+       if (!ram) continue;
+-      ram->attachStore();
+       if (!ram->seedInfo(&base,&bytes,hash)) continue;
+       candidate = static_cast<dev_t>(makedev(mjr->unsigned32BitValue(), mnr->unsigned32BitValue()));
+       snprintf(candidatePath, sizeof(candidatePath), "/dev/%s", name->getCStringNoCopy());
+diff --git a/PersistOverlay.h b/PersistOverlay.h
+--- a/PersistOverlay.h
++++ b/PersistOverlay.h
+@@ -108,6 +108,9 @@
+     memset (bitmap, 0, bb * kBlock);
+     if (ro) return Open::Blank;
+     if (!reset) return Open::Kept;
++    // Invalidate the previous header before clearing the bitmap so a torn reset cannot leave a valid header over a half-cleared map.
++    memset (block, 0, kBlock);
++    if (!ops.write (0, 1, block) || !ops.sync ()) return Open::Failed;
+     // The cleared bitmap goes out in one write (the store splits it into its largest transfers), not one command per block: a 210 GiB
+     // disk has 1680 bitmap blocks, and that many forced-unit-access writes held the medium long enough for the root volumes that
+     // share it to miss their publication deadline.

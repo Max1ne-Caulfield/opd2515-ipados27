@@ -1,0 +1,449 @@
+Unify root-union volume identity on iPadOS 27 and raise auth daemon Jetsam floor.
+
+1. Unconditionally enable native_union_identity() and native_union_visflags() across
+   statfs, getfsstat, vn_stat_noauth, getattrlist/getattrlistbulk, vnode_getattr,
+   mount_fillfsids, and proc_info (touching zero headers, preserving vfs_flags()
+   MNT_UNION for kern_exec.c). Fixes Files.app Browse tab & DockFolderViewService
+   fileReferenceURL('/') ENOENT -> TNode::GetNodeFromPath FAR=0x10 crash.
+2. Enforce a 512 MiB active/inactive Jetsam floor for unixnu-sapd (and 256 MiB for
+   unixnu-anisetted) in memstat_update_memlimit_locked so Unicorn x86_64 + AOSKit/CoreFP
+   is not killed at 160 MiB during Apple ID 2FA sign-in.
+
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+index 8e3bec7..97226d8 100644
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -194,6 +194,25 @@ memstat_update_memlimit_locked(proc_t p, bool use_active)
+ 	bool ledger_needed = false;
+ 	LCK_MTX_ASSERT(&proc_list_mlock, LCK_MTX_ASSERT_OWNED);
+ 
++	/* UniXNU auth daemons: Unicorn x86_64 + AOSKit/CoreFP needs >160 MiB dirty pages. */
++	const char *bname = proc_best_name(p);
++	if (bname != NULL) {
++		int32_t floor_mb = 0;
++		if (strcmp(bname, "unixnu-sapd") == 0) {
++			floor_mb = 512;
++		} else if (strncmp(bname, "unixnu-anisette", 15) == 0) {
++			floor_mb = 256;
++		}
++		if (floor_mb > 0) {
++			if (p->p_memstat_memlimit_active > 0 && p->p_memstat_memlimit_active < floor_mb) {
++				p->p_memstat_memlimit_active = floor_mb;
++			}
++			if (p->p_memstat_memlimit_inactive > 0 && p->p_memstat_memlimit_inactive < floor_mb) {
++				p->p_memstat_memlimit_inactive = floor_mb;
++			}
++		}
++	}
++
+ 	/* Cache limit value */
+ 	if (use_active && p->p_memstat_memlimit != p->p_memstat_memlimit_active) {
+ 		p->p_memstat_memlimit = p->p_memstat_memlimit_active;
+diff --git a/bsd/kern/proc_info.c b/bsd/kern/proc_info.c
+index 23bb9d6..1b53410 100644
+--- a/bsd/kern/proc_info.c
++++ b/bsd/kern/proc_info.c
+@@ -2710,7 +2710,8 @@ fill_vnodeinfo(vnode_t vp, struct vnode_info *vinfo, __unused boolean_t check_fs
+ 	}
+ 
+ 	if (vp->v_mount != dead_mountp) {
+-		vinfo->vi_fsid = vp->v_mount->mnt_vfsstat.f_fsid;
++		extern mount_t native_union_identity(mount_t mp);
++		vinfo->vi_fsid = native_union_identity(vp->v_mount)->mnt_vfsstat.f_fsid;
+ 	} else {
+ 		vinfo->vi_fsid.val[0] = 0;
+ 		vinfo->vi_fsid.val[1] = 0;
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index 351776e..7cb93cd 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -3086,6 +3086,21 @@ vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
+ 	    vap->va_vaflags & VA_REALFSID || !(vap->va_vaflags & VA_USEFSID))) {
+ 		VATTR_RETURN(vap, va_fsid, vp->v_mount->mnt_vfsstat.f_fsid.val[0]);
+ 	}
++	if (!(vap->va_vaflags & VA_REALFSID) && vp->v_mount != NULL) {
++		extern mount_t native_union_identity(mount_t mp);
++		mount_t top = native_union_identity(vp->v_mount);
++		if (top != vp->v_mount) {
++			if (VATTR_IS_ACTIVE(vap, va_fsid)) {
++				VATTR_RETURN(vap, va_fsid, top->mnt_vfsstat.f_fsid.val[0]);
++			}
++			if (VATTR_IS_SUPPORTED(vap, va_fsid64)) {
++				vap->va_fsid64 = top->mnt_vfsstat.f_fsid;
++			}
++			if (VATTR_IS_SUPPORTED(vap, va_devid)) {
++				vap->va_devid = top->mnt_vfsstat.f_fsid.val[0];
++			}
++		}
++	}
+ 
+ out:
+ 	vap->va_vaflags &= ~VA_USEFSID;
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+index 9726732..59195c0 100644
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -237,6 +237,54 @@ attrlist_pack_variable(struct _attrlist_buf *ab, const void *source, ssize_t cou
+ 	attrlist_pack_variable2(ab, source, count, NULL, 0);
+ }
+ 
++extern mount_t native_union_identity(mount_t mp);
++
++struct native_union_bulk_slot {
++	thread_t th;
++	mount_t mp;
++};
++static struct native_union_bulk_slot native_union_bulk_slots[32];
++
++static void
++native_union_bulk_set(mount_t mp)
++{
++	thread_t self = current_thread();
++	for (unsigned i = 0; i < 32; ++i) {
++		if (mp != NULL) {
++			thread_t expected = THREAD_NULL;
++			if (os_atomic_cmpxchg(&native_union_bulk_slots[i].th, expected, self, acq_rel)) {
++				os_atomic_store(&native_union_bulk_slots[i].mp, mp, release);
++				return;
++			}
++		} else if (os_atomic_load(&native_union_bulk_slots[i].th, acquire) == self) {
++			os_atomic_store(&native_union_bulk_slots[i].mp, NULL, release);
++			os_atomic_store(&native_union_bulk_slots[i].th, THREAD_NULL, release);
++			return;
++		}
++	}
++}
++
++static mount_t
++native_union_bulk_get(void)
++{
++	thread_t self = current_thread();
++	for (unsigned i = 0; i < 32; ++i) {
++		if (os_atomic_load(&native_union_bulk_slots[i].th, acquire) == self) {
++			return os_atomic_load(&native_union_bulk_slots[i].mp, acquire);
++		}
++	}
++	return NULL;
++}
++
++static mount_t
++native_union_pack_top(mount_t mp, vnode_t vp)
++{
++	mount_t real = mp != NULL ? mp : vp != NULL ? vp->v_mount : native_union_bulk_get();
++	mount_t top = real != NULL ? native_union_identity(real) : NULL;
++
++	return top != real ? top : NULL;
++}
++
+ /*
+  * Attempt to pack a string. This is a special case of a variable width attribute.
+  *
+@@ -1015,7 +1063,7 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+ 	vs.f_vol_name = NULL;
+ 	attr_max_buffer = proc_support_long_paths(vfs_context_proc(ctx)) ?
+ 	    ATTR_MAX_BUFFER_LONGPATHS : ATTR_MAX_BUFFER;
+-	mnt = vp->v_mount;
++	mnt = native_union_identity(vp->v_mount);
+ 
+ 	/* Check for invalid or dead mounts. */
+ 	if (!mnt || mnt == dead_mountp) {
+@@ -1764,8 +1812,12 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
+ 		attrlist_pack_string(abp, cnp, cnl);
+ 		abp->actual.commonattr |= ATTR_CMN_NAME;
+ 	}
++	const mount_t union_top = native_union_pack_top(mp, vp);
+ 	if (alp->commonattr & ATTR_CMN_DEVID) {
+-		if (mp) { /* caller needs real devid */
++		if (union_top) {
++			ATTR_PACK4((*abp), union_top->mnt_vfsstat.f_fsid.val[0]);
++			abp->actual.commonattr |= ATTR_CMN_DEVID;
++		} else if (mp) { /* caller needs real devid */
+ 			ATTR_PACK4((*abp),
+ 			    mp->mnt_vfsstat.f_fsid.val[0]);
+ 			abp->actual.commonattr |= ATTR_CMN_DEVID;
+@@ -1784,7 +1836,10 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
+ 		}
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_FSID) {
+-		if (mp) { /* caller needs real fsid */
++		if (union_top) {
++			ATTR_PACK8((*abp), union_top->mnt_vfsstat.f_fsid);
++			abp->actual.commonattr |= ATTR_CMN_FSID;
++		} else if (mp) { /* caller needs real fsid */
+ 			ATTR_PACK8((*abp),
+ 			    mp->mnt_vfsstat.f_fsid);
+ 			abp->actual.commonattr |= ATTR_CMN_FSID;
+@@ -2493,8 +2548,12 @@ attr_pack_common_extended(mount_t mp, struct vnode *vp, struct attrlist *alp,
+ 		abp->actual.forkattr |= ATTR_CMNEXT_NOFIRMLINKPATH;
+ 	}
+ 
++	const mount_t union_top = native_union_pack_top(mp, vp);
+ 	if (alp->forkattr & ATTR_CMNEXT_REALDEVID) {
+-		if (mp) {
++		if (union_top) {
++			ATTR_PACK4((*abp), union_top->mnt_vfsstat.f_fsid.val[0]);
++			abp->actual.forkattr |= ATTR_CMNEXT_REALDEVID;
++		} else if (mp) {
+ 			ATTR_PACK4((*abp),
+ 			    mp->mnt_vfsstat.f_fsid.val[0]);
+ 			abp->actual.forkattr |= ATTR_CMNEXT_REALDEVID;
+@@ -2511,7 +2570,10 @@ attr_pack_common_extended(mount_t mp, struct vnode *vp, struct attrlist *alp,
+ 	}
+ 
+ 	if (alp->forkattr & ATTR_CMNEXT_REALFSID) {
+-		if (mp) {
++		if (union_top) {
++			ATTR_PACK8((*abp), union_top->mnt_vfsstat.f_fsid);
++			abp->actual.forkattr |= ATTR_CMNEXT_REALFSID;
++		} else if (mp) {
+ 			ATTR_PACK8((*abp),
+ 			    mp->mnt_vfsstat.f_fsid);
+ 			abp->actual.forkattr |= ATTR_CMNEXT_REALFSID;
+@@ -4437,8 +4499,10 @@ unionread:
+ 			 * filesystem to be rapidly aged.
+ 			 */
+ 			ut->uu_flag |= UT_KERN_RAGE_VNODES;
++			native_union_bulk_set(dvp->v_mount);
+ 			error = VNOP_GETATTRLISTBULK(dvp, &al, va, auio, NULL,
+ 			    options, &eofflag, &count, ctx);
++			native_union_bulk_set(NULL);
+ 			ut->uu_flag &= ~UT_KERN_RAGE_VNODES;
+ 
+ 			zfree(ZV_NAMEI, va_name);
+@@ -4462,8 +4526,10 @@ unionread:
+ 		count = 0;
+ 
+ 		ut->uu_flag |= UT_KERN_RAGE_VNODES;
++		native_union_bulk_set(dvp->v_mount);
+ 		error = readdirattr(dvp, fvdata, auio, &al, options,
+ 		    &count, &eofflag, ctx);
++		native_union_bulk_set(NULL);
+ 		ut->uu_flag &= ~UT_KERN_RAGE_VNODES;
+ 	}
+ 
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 5b038ca..442959a 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -4790,6 +4790,8 @@ mount_getvfscnt(void)
+ 
+ 
+ 
++mount_t native_union_identity(mount_t mp);
++
+ static int
+ mount_fillfsids(fsid_t *fsidlst, int count)
+ {
+@@ -4799,6 +4801,9 @@ mount_fillfsids(fsid_t *fsidlst, int count)
+ 	actual = 0;
+ 	mount_list_lock();
+ 	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
++		if (native_union_identity(mp) != mp) {
++			continue;
++		}
+ 		if (actual < count) {
+ 			fsidlst[actual] = mp->mnt_vfsstat.f_fsid;
+ 			actual++;
+@@ -4823,6 +4828,9 @@ sysctl_vfs_getvfslist(fsid_t *fsidlst, unsigned long count, unsigned long *actua
+ 	*actual = 0;
+ 	mount_list_lock();
+ 	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
++		if (native_union_identity(mp) != mp) {
++			continue;
++		}
+ 		(*actual)++;
+ 		if (*actual <= count) {
+ 			fsidlst[(*actual) - 1] = mp->mnt_vfsstat.f_fsid;
+@@ -4890,6 +4898,8 @@ again:
+ /*
+  * Do a sysctl by fsid.
+  */
++uint32_t native_union_visflags(mount_t mp);
++
+ static int
+ sysctl_vfs_ctlbyfsid(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
+     struct sysctl_req *req)
+@@ -5039,7 +5049,7 @@ sysctl_vfs_ctlbyfsid(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
+ 			struct user64_statfs *sfs = &sfsbuf->osfs64;
+ 
+ 			bzero(sfs, sizeof(*sfs));
+-			sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++			sfs->f_flags = native_union_visflags(mp);
+ 			sfs->f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 			sfs->f_bsize = (user64_long_t)sp->f_bsize;
+ 			sfs->f_iosize = (user64_long_t)sp->f_iosize;
+@@ -5060,7 +5070,7 @@ sysctl_vfs_ctlbyfsid(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
+ 			long temp;
+ 
+ 			bzero(sfs, sizeof(*sfs));
+-			sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++			sfs->f_flags = native_union_visflags(mp);
+ 			sfs->f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 
+ 			/*
+@@ -13504,3 +13514,27 @@ vnode_isappendonly(vnode_t vp)
+ {
+ 	return os_atomic_load(&vp->v_ext_flag, relaxed) & VE_APPENDONLY;
+ }
++
++mount_t
++native_union_identity(mount_t mp)
++{
++	mount_t top = rootvnode != NULLVP ? rootvnode->v_mount : NULL;
++	if (mp != NULL && top != NULL && top != mp && (top->mnt_flag & MNT_UNION) && top->mnt_vnodecovered != NULLVP &&
++	    top->mnt_vnodecovered->v_mount == mp && (mp->mnt_flag & MNT_ROOTFS)) {
++		return top;
++	}
++	return mp;
++}
++
++uint32_t
++native_union_visflags(mount_t mp)
++{
++	uint32_t flags = mp->mnt_flag & MNT_VISFLAGMASK;
++	vnode_t covered = mp->mnt_vnodecovered;
++
++	if ((mp->mnt_flag & MNT_UNION) && covered != NULLVP && (covered->v_flag & VROOT) && covered->v_mount != NULL &&
++	    (covered->v_mount->mnt_flag & MNT_ROOTFS)) {
++		flags |= MNT_ROOTFS;
++	}
++	return flags;
++}
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index e9548ab..eda94e1 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -3748,6 +3748,10 @@ statfs_internal(proc_t p, struct mount *mp, user_addr_t bufp)
+  *	vfs_update_vfsstat:???
+  *	munge_statfs:EFAULT
+  */
++extern uint32_t native_union_visflags(mount_t mp);
++extern mount_t native_union_identity(mount_t mp);
++#define NATIVE_UNION_IDENTITY(mp) native_union_identity(mp)
++
+ /* ARGSUSED */
+ int
+ statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
+@@ -3765,7 +3769,7 @@ statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
+ 		return error;
+ 	}
+ 	vp = nd.ni_vp;
+-	mp = vp->v_mount;
++	mp = NATIVE_UNION_IDENTITY(vp->v_mount);
+ 	nameidone(&nd);
+ 
+ 	error = statfs_internal(p, mp, uap->buf);
+@@ -3794,7 +3798,7 @@ fstatfs(proc_t p, struct fstatfs_args *uap, __unused int32_t *retval)
+ 
+ 	AUDIT_ARG(vnpath_withref, vp, ARG_VNODE1);
+ 
+-	mp = vp->v_mount;
++	mp = NATIVE_UNION_IDENTITY(vp->v_mount);
+ 	if (!mp) {
+ 		error = EBADF;
+ 		goto out_vnode;
+@@ -3828,20 +3832,9 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ 	sfs->f_files = vsfs->f_files;
+ 	sfs->f_ffree = vsfs->f_ffree;
+ 	sfs->f_fsid = vsfs->f_fsid;
+-	/*
+-	 * The SystemOS volume is a union over the root volume, and an Apple device has their files on one system partition: BaseBoard's
+-	 * BSPathExistsOnSystemPartition compares this number for /System with the one for a daemon's executable. Report one number.
+-	 * macOS reports the root volume as the union instead (macos-union-one-volume.patch, native_union_identity).
+-	 */
+-#if !XNU_TARGET_OS_OSX
+-	if ((mp->mnt_flag & MNT_UNION) && mp->mnt_vnodecovered != NULLVP && (mp->mnt_vnodecovered->v_flag & VROOT) &&
+-	    (mp->mnt_vnodecovered->v_mount->mnt_flag & MNT_ROOTFS)) {
+-		sfs->f_fsid = mp->mnt_vnodecovered->v_mount->mnt_vfsstat.f_fsid;
+-	}
+-#endif
+ 	sfs->f_owner = vsfs->f_owner;
+ 	sfs->f_type = mp->mnt_vtable->vfc_typenum;
+-	sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++	sfs->f_flags = native_union_visflags(mp);
+ 	sfs->f_fssubtype = vsfs->f_fssubtype;
+ 	sfs->f_flags_ext = vfs_getextflags(mp);
+ 	vfs_getfstypename(mp, sfs->f_fstypename, MFSTYPENAMELEN);
+@@ -3877,7 +3870,7 @@ statfs64(__unused struct proc *p, struct statfs64_args *uap, __unused int32_t *r
+ 		goto out;
+ 	}
+ 	vp = ndp->ni_vp;
+-	mp = vp->v_mount;
++	mp = NATIVE_UNION_IDENTITY(vp->v_mount);
+ 	nameidone(ndp);
+ 
+ #if CONFIG_MACF
+@@ -3935,7 +3928,7 @@ fstatfs64(__unused struct proc *p, struct fstatfs64_args *uap, __unused int32_t
+ 
+ 	AUDIT_ARG(vnpath_withref, vp, ARG_VNODE1);
+ 
+-	mp = vp->v_mount;
++	mp = NATIVE_UNION_IDENTITY(vp->v_mount);
+ 	if (!mp) {
+ 		error = EBADF;
+ 		goto out;
+@@ -3985,6 +3978,9 @@ getfsstat_callback(mount_t mp, void * arg)
+ 	int error, my_size;
+ 	vfs_context_t ctx = vfs_context_current();
+ 
++	if (NATIVE_UNION_IDENTITY(mp) != mp) {
++		return VFS_RETURNED;
++	}
+ 	if (fstp->sfsp && fstp->count < fstp->maxcount) {
+ #if CONFIG_MACF
+ 		error = mac_mount_check_stat(ctx, mp);
+@@ -4168,6 +4164,9 @@ getfsstat64_callback(mount_t mp, void * arg)
+ 	struct statfs64 sfs;
+ 	int error;
+ 
++	if (NATIVE_UNION_IDENTITY(mp) != mp) {
++		return VFS_RETURNED;
++	}
+ 	if (fstp->sfsp && fstp->count < fstp->maxcount) {
+ #if CONFIG_MACF
+ 		error = mac_mount_check_stat(vfs_context_current(), mp);
+@@ -14664,7 +14663,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+ 		struct user64_statfs sfs;
+ 		my_size = copy_size = sizeof(sfs);
+ 		bzero(&sfs, my_size);
+-		sfs.f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++		sfs.f_flags = native_union_visflags(mp);
+ 		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
+ 		sfs.f_bsize = (user64_long_t)sfsp->f_bsize;
+@@ -14690,7 +14689,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+ 		my_size = copy_size = sizeof(sfs);
+ 		bzero(&sfs, my_size);
+ 
+-		sfs.f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++		sfs.f_flags = native_union_visflags(mp);
+ 		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
+ 
+diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
+index 8ab165e..2db3177 100644
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -110,6 +110,7 @@
+ 
+ #include <IOKit/IOBSD.h>
+ #include <libkern/section_keywords.h>
++extern mount_t native_union_identity(mount_t mp);
+ 
+ static int vn_closefile(struct fileglob *fp, vfs_context_t ctx);
+ static int vn_ioctl(struct fileproc *fp, u_long com, caddr_t data,
+@@ -1592,6 +1593,14 @@ vn_stat_noauth(struct vnode *vp, void *sbptr, kauth_filesec_t *xsec, int isstat6
+ 		sb->st_dev = va.va_fsid;
+ 		sb->st_ino = (ino_t)va.va_fileid;
+ 	}
++	if (native_union_identity(vp->v_mount) != vp->v_mount) {
++		dev_t root_dev = native_union_identity(vp->v_mount)->mnt_vfsstat.f_fsid.val[0];
++		if (isstat64 != 0) {
++			sb64->st_dev = root_dev;
++		} else {
++			sb->st_dev = root_dev;
++		}
++	}
+ 	mode = va.va_mode;
+ 	switch (vp->v_type) {
+ 	case VREG:

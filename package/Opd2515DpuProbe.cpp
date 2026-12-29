@@ -941,7 +941,6 @@ bool dsi0ExitUlpsLocked(volatile uint8_t *dsi, uint32_t lanes) {
     }
     arefHold(false);
     if (tmpMdss) tmpMdss->release();
-    opd2515_disp::vblankResume(&gVblank);
     sm8845_usbcon_printf("[dpu] ulps EXIT  lanes=0x%02x -> %s (PHY_148=0x%08x inUlps=0x%02x)\r\n",
                          lanes, ok ? "OK" : "FAIL", ulpsSt, inUlps);
     return ok;
@@ -1014,7 +1013,8 @@ void runDsiUlpsTest() {
         bool entered = dsi0EnterUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5);
         if (entered) {
             IOSleep(50);
-            (void)dsi0ExitUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5);
+            if (dsi0ExitUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5) && !gPanelAsleep)
+                opd2515_disp::vblankResume(&gVblank);
         }
         dsiMap->release();
     } else {
@@ -1177,48 +1177,62 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
         sm8845_usbcon_printf("\r\n[dpu] panel SLEEP IN dma=0x%x (bl=0, 0x28, 0x10, ulps=%u)\r\n",
                              gPanelResult.dcsMask, __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE));
     } else {
+        bool ulpsOk = true;
         if (__atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE)) {
             if (!dsi0ExitUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5)) {
                 cleanCycle = false;
                 IOSleep(5);
-                if (!dsi0ExitUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5))
+                if (!dsi0ExitUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5)) {
+                    ulpsOk = false;
                     gPanelResult.lastFailure = "ulpsExit";
+                }
             }
         }
-        uint32_t sOut[1] = { 0x80050011u }; // DCS Sleep Out (0x11)
-        uint32_t dOn[1]  = { 0x80050029u }; // DCS Display On (0x29)
-        recordDcs(dsi0SendDma(dsi, pkt, sOut, 1u, 4u, "DCS_SLPOUT(0x11)"), 1u, "sleepOut");
-        IOSleep(120);
-        recordDcs(dsi0SendDma(dsi, pkt, dOn,  1u, 4u, "DCS_DISPON(0x29)"), 2u, "displayOn");
-        IOSleep(20);
-        int32_t pct = __atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE);
-        if (pct < 5) pct = 55;
-        uint32_t targetLvl = opd2515_bl::dbv(pct);
-        if (targetLvl < 1u) targetLvl = 1u;
-        if (targetLvl > opd2515_disp::kDsiBlNormalMax) targetLvl = opd2515_disp::kDsiBlNormalMax;
-        // Smooth 12-step quadratic OLED fade-in (~132 ms) back to the exact steady user brightness.
-        bool restored = false;
-        for (uint32_t i = 1u; i <= 12u; ++i) {
-            uint32_t stepLvl = (i == 12u)
-                ? targetLvl
-                : (1u + ((targetLvl > 1u ? targetLvl - 1u : 0u) * i * i) / 144u);
-            uint32_t stepPkt[2] = { 0xc0390003u, 0x51u | (((stepLvl >> 8) & 0xffu) << 8) | ((stepLvl & 0xffu) << 16) };
-            restored = dsi0SendDma(dsi, pkt, stepPkt, 2u, 8u, i == 12u ? "DCS_BL(restore)" : nullptr);
-            if (i < 12u) IOSleep(12);
+        if (ulpsOk) {
+            uint32_t sOut[1] = { 0x80050011u }; // DCS Sleep Out (0x11)
+            uint32_t dOn[1]  = { 0x80050029u }; // DCS Display On (0x29)
+            recordDcs(dsi0SendDma(dsi, pkt, sOut, 1u, 4u, "DCS_SLPOUT(0x11)"), 1u, "sleepOut");
+            IOSleep(120);
+            recordDcs(dsi0SendDma(dsi, pkt, dOn,  1u, 4u, "DCS_DISPON(0x29)"), 2u, "displayOn");
+            IOSleep(20);
+            int32_t pct = __atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE);
+            if (pct < 5) pct = 55;
+            uint32_t targetLvl = opd2515_bl::dbv(pct);
+            if (targetLvl < 1u) targetLvl = 1u;
+            if (targetLvl > opd2515_disp::kDsiBlNormalMax) targetLvl = opd2515_disp::kDsiBlNormalMax;
+            // Smooth 12-step quadratic OLED fade-in (~132 ms) back to the exact steady user brightness.
+            bool restored = false;
+            for (uint32_t i = 1u; i <= 12u; ++i) {
+                uint32_t stepLvl = (i == 12u)
+                    ? targetLvl
+                    : (1u + ((targetLvl > 1u ? targetLvl - 1u : 0u) * i * i) / 144u);
+                uint32_t stepPkt[2] = { 0xc0390003u, 0x51u | (((stepLvl >> 8) & 0xffu) << 8) | ((stepLvl & 0xffu) << 16) };
+                restored = dsi0SendDma(dsi, pkt, stepPkt, 2u, 8u, i == 12u ? "DCS_BL(restore)" : nullptr);
+                if (i < 12u) IOSleep(12);
+            }
+            __atomic_store_n(&gBlTarget, targetLvl, __ATOMIC_RELEASE);
+            if (!restored) {
+                cleanCycle = false;
+                gPanelResult.lastFailure = "restore";
+                IOSleep(16);
+                uint32_t bl[2] = { 0xc0390003u, 0x51u | (((targetLvl >> 8) & 0xffu) << 8) | ((targetLvl & 0xffu) << 16) };
+                restored = dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(retry)");
+            }
+            recordDcs(restored, 4u, "restoreRetry");
+            sm8845_usbcon_printf("\r\n[dpu] panel WAKE OUT dma=0x%x (0x11, 0x29, bl=%d%% dbv=%u, ulps=%u)\r\n",
+                                 gPanelResult.dcsMask, pct, targetLvl, __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE));
         }
-        __atomic_store_n(&gBlTarget, targetLvl, __ATOMIC_RELEASE);
-        if (!restored) {
-            cleanCycle = false;
-            gPanelResult.lastFailure = "restore";
-            IOSleep(16);
-            uint32_t bl[2] = { 0xc0390003u, 0x51u | (((targetLvl >> 8) & 0xffu) << 8) | ((targetLvl & 0xffu) << 16) };
-            restored = dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(retry)");
+        if (ulpsOk && gPanelResult.dcsMask == 7u &&
+            __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE) == 0u) {
+            gPanelAsleep = false;
+            opd2515_disp::vblankResume(&gVblank);
+        } else {
+            gPanelAsleep = true;
+            pktMap->release();
+            dsiMap->release();
+            if (gDsiLock) IOLockUnlock(gDsiLock);
+            return false;
         }
-        recordDcs(restored, 4u, "restoreRetry");
-        gPanelAsleep = false;
-        opd2515_disp::vblankResume(&gVblank);
-        sm8845_usbcon_printf("\r\n[dpu] panel WAKE OUT dma=0x%x (0x11, 0x29, bl=%d%% dbv=%u, ulps=%u)\r\n",
-                             gPanelResult.dcsMask, pct, targetLvl, __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE));
     }
     const uint32_t active = __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE);
     const bool complete = sleepIn

@@ -49,3 +49,4 @@ opd2515-high-memory-zone-va.patch
 opd2515-ui-exit-status.patch
 opd2515-bindfs-vget-and-stable-id.patch
 0026-upstream-native-non-cprotect-compat.patch
+opd2515-ipados27-vfs-union-and-sapd-jetsam.patch

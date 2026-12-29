@@ -39,10 +39,27 @@ PY
 )
 KERNEL_ARGS=${UNIXNU_KERNEL_ARGS:-"$DEFAULT_ARGS"}
 
-if [ "${#KERNEL_ARGS}" -ge 1020 ]; then
-  echo "error: KERNEL_ARGS length (${#KERNEL_ARGS}) exceeds DarwinBoot 1020-byte safety limit" >&2
-  exit 1
-fi
+python3 - "$KERNEL_ARGS" <<'PY'
+import sys
+args = sys.argv[1]
+raw = args.encode("utf-8")
+if len(raw) >= 1020:
+    raise SystemExit(f"error: KERNEL_ARGS UTF-8 length ({len(raw)}) exceeds DarwinBoot 1020-byte safety limit")
+tokens = args.split()
+keys = []
+for tok in tokens:
+    key = tok.split("=", 1)[0]
+    if key in keys:
+        raise SystemExit(f"error: duplicate kernel argument key {key}")
+    keys.append(key)
+if "fb-bgra=1" not in tokens:
+    raise SystemExit("error: KERNEL_ARGS must keep fb-bgra=1")
+if "tu-cb=0" not in tokens:
+    raise SystemExit("error: KERNEL_ARGS must keep tu-cb=0")
+if any(tok == "fb-10bit=1" or tok.startswith("fb-10bit=") for tok in tokens):
+    raise SystemExit("error: KERNEL_ARGS must not enable fb-10bit")
+print(f"KERNEL_ARGS UTF-8 bytes: {len(raw)}")
+PY
 
 for req in "$KERNEL" "$UNIXNU_EFI" "$DARWINBOOT_EFI"; do
   if [ ! -f "$req" ]; then
@@ -55,8 +72,20 @@ HAS_VROOT=0
 [ -f "$VROOT" ] && HAS_VROOT=1
 HAS_DATA=0
 [ -f "$DATA_SEED" ] && HAS_DATA=1
+if [ -n "$GPU_ADDON" ] && [ ! -f "$GPU_ADDON" ]; then
+  echo "error: GPU_ADDON was set but is missing: $GPU_ADDON" >&2
+  exit 1
+fi
+if [ -n "$TRUSTCACHE_IN" ] && [ ! -f "$TRUSTCACHE_IN" ]; then
+  echo "error: TRUSTCACHE_IN was set but is missing: $TRUSTCACHE_IN" >&2
+  exit 1
+fi
 HAS_ADDON=0
 [ -n "$GPU_ADDON" ] && [ -f "$GPU_ADDON" ] && HAS_ADDON=1
+if [ "$HAS_ADDON" = "1" ] && [ -z "$TRUSTCACHE_IN" ]; then
+  echo "error: HAS_ADDON=1 requires UNIXNU_TRUSTCACHE" >&2
+  exit 1
+fi
 if [ "${ALLOW_INCOMPLETE:-0}" != "1" ]; then
   if [ "$HAS_VROOT" != "1" ] || [ "$HAS_DATA" != "1" ]; then
     echo "error: full native iPadOS 27 bootimg requires both root-policies.bin (found=$HAS_VROOT) and scratch-data.img (found=$HAS_DATA); set ALLOW_INCOMPLETE=1 to override" >&2

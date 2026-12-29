@@ -10,11 +10,23 @@
 #include <sys/vnode.h>
 #include <sys/uio.h>
 #include <sys/dirent.h>
+#include <sys/mount.h>
 #include <kern/kalloc.h>
 #include <pexpert/pexpert.h>
 
 extern void boot_log_startup_result(const char *, int) __attribute__((weak_import));
 extern void sm8845_usbcon_printf(const char *, ...) __printflike(1, 2) __attribute__((weak_import));
+// kern_exec.c: the staged system apps' union view over /Applications (stage 5 = mounted and seen) and their one-time copy into Data.
+extern volatile int native_staged_union_stage __attribute__((weak_import));
+extern volatile int native_staged_union_status __attribute__((weak_import));
+extern volatile int native_staged_apps_stage __attribute__((weak_import));
+extern volatile int native_staged_apps_dirs __attribute__((weak_import));
+extern volatile int native_staged_apps_files __attribute__((weak_import));
+extern volatile int native_staged_apps_mib __attribute__((weak_import));
+extern volatile int native_staged_apps_failed __attribute__((weak_import));
+extern volatile int native_staged_apps_error __attribute__((weak_import));
+// bind_vfsops.c: lets a boot-time bindfs mount pass without the entitlement of a user process.
+extern volatile int native_bindfs_boot_mount __attribute__((weak_import));
 static int policy_step(const char *stage, int result) {
  if (&boot_log_startup_result) boot_log_startup_result(stage, result);
  return result;
@@ -58,7 +70,7 @@ static const char auth_lite_jobs[]=
  "com.apple.fairplayd.A2,com.apple.mobile.obliteration,com.apple.coreduetd,"
  "com.apple.aonsensed,com.apple.seputil,"
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
- "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd";
+ "com.apple.siriknowledged,com.apple.duetexpertd,com.apple.modelcatalogd";
 // The board's always-on switches (pexpert/gen/bootargs.c reads them after the command line, which wins), so the boot loader's line,
 // at most 1000 bytes, carries only what changes between images: the staged system apps' view over /Applications (their icons), the
 // data-protection class kept on the unencrypted Data volume (PosterBoard's wallpaper store), and the camera daemon off (no camera:
@@ -205,9 +217,30 @@ static int opd2515_write_plist_file(proc_t p, uint64_t scratch, const char *path
  return err;
 }
 
+static int opd2515_existing_plist_keep(proc_t p, uint64_t scratch, const char *path) {
+ int32_t result = 0;
+ int err = copyout(path, scratch, strlen(path) + 1);
+ if (err) return 1;
+ struct open_args ck = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
+ err = open(p, &ck, &result);
+ if (err == ENOENT) return 0;
+ if (err) return 1;
+ int fd = result;
+ char head[16];
+ struct read_args rd = {.fd = fd, .cbuf = scratch + 0x200, .nbyte = sizeof(head)};
+ user_ssize_t nread = 0;
+ int rerr = read(p, &rd, &nread);
+ struct close_args cl = {.fd = fd};
+ (void)sys_close(p, &cl, &result);
+ if (rerr || nread <= 0) return 1;
+ if (copyin(scratch + 0x200, head, (size_t)nread > sizeof(head) ? sizeof(head) : (size_t)nread)) return 1;
+ if (nread >= 8 && memcmp(head, "bplist00", 8) == 0) return 1;
+ return 1;
+}
+
 // One-shot default locale initializer: seeds Simplified Chinese (zh-Hans-CN / zh_CN)
 // across mobile, root, and system-wide GlobalPreferences plists. A marker file keeps
-// later user language choices untouched.
+// later user language choices untouched. Existing preference files are never overwritten.
 static int opd2515_init_zh_hans_locale(proc_t p, uint64_t scratch) {
  int locale_zh = 1;
  PE_parse_boot_argn("locale-zh", &locale_zh, sizeof(locale_zh));
@@ -262,15 +295,19 @@ static int opd2515_init_zh_hans_locale(proc_t p, uint64_t scratch) {
   }
  }
 
- int merr = opd2515_write_plist_file(
-  p, scratch, "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist",
-  zh_locale_plist, 501, 501);
- int rerr = opd2515_write_plist_file(
-  p, scratch, "/private/var/root/Library/Preferences/.GlobalPreferences.plist",
-  zh_locale_plist, 0, 0);
- int serr = opd2515_write_plist_file(
-  p, scratch, "/private/var/preferences/.GlobalPreferences.plist",
-  zh_locale_plist, 0, 0);
+ int merr = 0, rerr = 0, serr = 0;
+ if (!opd2515_existing_plist_keep(p, scratch, "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist"))
+  merr = opd2515_write_plist_file(
+   p, scratch, "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist",
+   zh_locale_plist, 501, 501);
+ if (!opd2515_existing_plist_keep(p, scratch, "/private/var/root/Library/Preferences/.GlobalPreferences.plist"))
+  rerr = opd2515_write_plist_file(
+   p, scratch, "/private/var/root/Library/Preferences/.GlobalPreferences.plist",
+   zh_locale_plist, 0, 0);
+ if (!opd2515_existing_plist_keep(p, scratch, "/private/var/preferences/.GlobalPreferences.plist"))
+  serr = opd2515_write_plist_file(
+   p, scratch, "/private/var/preferences/.GlobalPreferences.plist",
+   zh_locale_plist, 0, 0);
 
  int mkerr = -1;
  if (merr == 0 && rerr == 0 && serr == 0) {
@@ -300,7 +337,113 @@ static int opd2515_init_zh_hans_locale(proc_t p, uint64_t scratch) {
 #define OPD_LOOKUP_NOFOLLOW VNODE_LOOKUP_NOFOLLOW
 #endif
 
-static int opd2515_list_dir_names(const char *path, char (*names)[64], unsigned max, unsigned *found, int *truncated) {
+static int opd2515_path_is_dir(const char *path) {
+ vfs_context_t ctx = vfs_context_current();
+ vnode_t vp = NULLVP;
+ int err = vnode_lookup(path, OPD_LOOKUP_NOFOLLOW, &vp, ctx);
+ if (err) return 0;
+ const int isdir = vnode_isdir(vp);
+ vnode_put(vp);
+ return isdir;
+}
+
+static int opd2515_init_shanghai_timezone(proc_t p, uint64_t scratch) {
+ int tz = 1;
+ PE_parse_boot_argn("tz-shanghai", &tz, sizeof(tz));
+ if (tz == 0) return 0;
+ const char *marker = "/private/var/ngpu/tz-shanghai-1";
+ const char *zone = "/usr/share/zoneinfo.default/Asia/Shanghai";
+ const char *localtime = "/private/etc/localtime";
+ const char *tmp = "/private/etc/localtime.opd2515.tmp";
+ int32_t result = 0;
+ int err = copyout(marker, scratch, strlen(marker) + 1);
+ if (err) return err;
+ struct open_args ck = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
+ if (open(p, &ck, &result) == 0) {
+  struct close_args cl = {.fd = result};
+  (void)sys_close(p, &cl, &result);
+  return 0;
+ }
+ if (!opd2515_path_is_dir("/usr/share/zoneinfo.default")) return 0;
+ if (copyout(zone, scratch, strlen(zone) + 1)) return 0;
+ {
+  struct open_args zo = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
+  int zerr = open(p, &zo, &result);
+  if (zerr) return 0;
+  struct close_args cl = {.fd = result};
+  (void)sys_close(p, &cl, &result);
+ }
+ char current[192];
+ current[0] = 0;
+ int missing = 0;
+ if (copyout(localtime, scratch, strlen(localtime) + 1) == 0) {
+  struct readlink_args rl = {.path = scratch, .buf = scratch + 0x200, .count = 191};
+  int nread = 0;
+  int lerr = readlink(p, &rl, &nread);
+  if (lerr == ENOENT) missing = 1;
+  else if (!lerr && nread > 0 && nread < 191 && copyin(scratch + 0x200, current, (size_t)nread) == 0) current[nread] = 0;
+  else return 0;
+ } else return 0;
+ const int utc = missing ||
+  strcmp(current, "/usr/share/zoneinfo.default/UTC") == 0 ||
+  strcmp(current, "/usr/share/zoneinfo.default/GMT") == 0 ||
+  strcmp(current, "/usr/share/zoneinfo/UTC") == 0 ||
+  strcmp(current, "/usr/share/zoneinfo/GMT") == 0 ||
+  strcmp(current, "UTC") == 0 || strcmp(current, "GMT") == 0;
+ if (!utc) return 0;
+ if (copyout(tmp, scratch, strlen(tmp) + 1) == 0) {
+  struct unlink_args rm = {.path = scratch};
+  (void)unlink(p, &rm, &result);
+ }
+ if (copyout(zone, scratch, strlen(zone) + 1) || copyout(tmp, scratch + 0x100, strlen(tmp) + 1)) return EFAULT;
+ struct symlink_args sl = {.path = scratch, .link = scratch + 0x100};
+ err = symlink(p, &sl, &result);
+ if (err) return err;
+ if (copyout(tmp, scratch, strlen(tmp) + 1) || copyout(localtime, scratch + 0x100, strlen(localtime) + 1)) return EFAULT;
+ struct rename_args rn = {.from = scratch, .to = scratch + 0x100};
+ err = rename(p, &rn, &result);
+ if (err) return err;
+ if (copyout("/private/var/ngpu", scratch, strlen("/private/var/ngpu") + 1) == 0) {
+  struct mkdir_args md = {.path = scratch, .mode = 0755};
+  (void)mkdir(p, &md, &result);
+ }
+ err = copyout(marker, scratch, strlen(marker) + 1);
+ if (!err) {
+  struct open_args mk = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, .mode = 0644};
+  err = open(p, &mk, &result);
+  if (!err) { struct close_args cl = {.fd = result}; err = sys_close(p, &cl, &result); }
+  else if (err == EEXIST) err = 0;
+ }
+ return err;
+}
+
+static int opd2515_rerun_migration_once(proc_t p, uint64_t scratch) {
+ int rerun = 0;
+ PE_parse_boot_argn("rerun-migration", &rerun, sizeof(rerun));
+ if (rerun != 1) return 0;
+ static const char *const dirs[] = {
+  "/private/var/containers",
+  "/private/var/containers/Data",
+  "/private/var/containers/Data/Application",
+  "/private/var/containers/Shared",
+  "/private/var/containers/Shared/AppGroup",
+ };
+ int32_t result = 0;
+ for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+  if (copyout(dirs[i], scratch, strlen(dirs[i]) + 1)) return EFAULT;
+  struct mkdir_args md = {.path = scratch, .mode = 0755};
+  int merr = mkdir(p, &md, &result);
+  if (merr && merr != EEXIST) return merr;
+  if (!opd2515_path_is_dir(dirs[i])) return ENOTDIR;
+ }
+ const char *mig = "/private/var/mobile/Library/Preferences/com.apple.migration.plist";
+ if (copyout(mig, scratch, strlen(mig) + 1)) return EFAULT;
+ struct unlink_args rm = {.path = scratch};
+ int uerr = unlink(p, &rm, &result);
+ return (uerr == ENOENT) ? 0 : uerr;
+}
+
+static int opd2515_list_dir_names(const char *path, char (*names)[128], unsigned max, unsigned *found, int *truncated) {
  vfs_context_t ctx = vfs_context_current();
  vnode_t vp = NULLVP;
  *found = 0;
@@ -343,7 +486,7 @@ static int opd2515_list_dir_names(const char *path, char (*names)[64], unsigned 
    const int dot = entry->d_namlen > 0 && entry->d_name[0] == '.' &&
     (entry->d_namlen == 1 || (entry->d_namlen == 2 && entry->d_name[1] == '.'));
    if (!dot && entry->d_namlen > 0) {
-    if (entry->d_namlen < 64) {
+    if (entry->d_namlen < 128) {
      memcpy(names[*found], entry->d_name, entry->d_namlen);
      names[(*found)++][entry->d_namlen] = 0;
     } else if (truncated) {
@@ -362,9 +505,9 @@ static int opd2515_list_dir_names(const char *path, char (*names)[64], unsigned 
  return err;
 }
 
-// Bounded-depth recursive delete (no symlink traversal; paths kept strictly < 256 B in scratch+0x000).
+// Bounded-depth recursive delete (no symlink traversal; paths kept strictly < 384 B in scratch+0x000).
 static int opd2515_rm_tree(proc_t p, uint64_t scratch, const char *path, int depth, int *removed) {
- if (depth > 4 || strlen(path) >= 256) return ENAMETOOLONG;
+ if (depth > 8 || strlen(path) >= 384) return ENAMETOOLONG;
  vfs_context_t ctx = vfs_context_current();
  vnode_t vp = NULLVP;
  int err = vnode_lookup(path, OPD_LOOKUP_NOFOLLOW, &vp, ctx);
@@ -382,15 +525,15 @@ static int opd2515_rm_tree(proc_t p, uint64_t scratch, const char *path, int dep
   if (!err && removed) (*removed)++;
   return err == ENOENT ? 0 : err;
  }
- char (*names)[64] = kalloc_data(64 * 64, Z_WAITOK);
- char *child = kalloc_data(256, Z_WAITOK);
+ char (*names)[128] = kalloc_data(64 * 128, Z_WAITOK);
+ char *child = kalloc_data(384, Z_WAITOK);
  if (!names || !child) {
-  if (names) kfree_data(names, 64 * 64);
-  if (child) kfree_data(child, 256);
+  if (names) kfree_data(names, 64 * 128);
+  if (child) kfree_data(child, 384);
   return ENOMEM;
  }
  int first_err = 0;
- for (int batch = 0; batch < 16; ++batch) {
+ for (int batch = 0; batch < 64; ++batch) {
   unsigned count = 0;
   int truncated = 0;
   int lerr = opd2515_list_dir_names(path, names, 64, &count, &truncated);
@@ -404,8 +547,8 @@ static int opd2515_rm_tree(proc_t p, uint64_t scratch, const char *path, int dep
    break;
   }
   for (unsigned i = 0; i < count; ++i) {
-   int n = snprintf(child, 256, "%s/%s", path, names[i]);
-   if (n <= 0 || n >= 256) {
+   int n = snprintf(child, 384, "%s/%s", path, names[i]);
+   if (n <= 0 || n >= 384) {
     if (!first_err) first_err = ENAMETOOLONG;
     continue;
    }
@@ -414,8 +557,8 @@ static int opd2515_rm_tree(proc_t p, uint64_t scratch, const char *path, int dep
   }
   if (!truncated || first_err) break;
  }
- kfree_data(child, 256);
- kfree_data(names, 64 * 64);
+ kfree_data(child, 384);
+ kfree_data(names, 64 * 128);
  if (first_err) return first_err;
  err = copyout(path, scratch, strlen(path) + 1);
  if (err) return err;
@@ -428,19 +571,23 @@ static int opd2515_rm_tree(proc_t p, uint64_t scratch, const char *path, int dep
 // One-shot icon cache invalidation so iconservicesagent regenerates sidebar icons cleanly with CPU rendering.
 // Includes /private/var/folders/zz (UID 240 _iconservices cache), strictly matching com.apple.iconservices{,.store} only.
 static int opd2515_reset_icon_cache_once(proc_t p, uint64_t scratch) {
- const char *marker = "/private/var/ngpu/icon-cache-reset-4";
+ const char *marker = "/private/var/ngpu/icon-cache-reset-6";
  int32_t result = 0;
  int err = copyout(marker, scratch, strlen(marker) + 1);
  if (err) {
-  if (&sm8845_usbcon_printf) sm8845_usbcon_printf("[boot] icon-cache-reset-4: copyout err=%d\r\n", err);
+  if (&sm8845_usbcon_printf) sm8845_usbcon_printf("[boot] icon-cache-reset-6: copyout err=%d\r\n", err);
   return err;
  }
  struct open_args ck = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
  if (open(p, &ck, &result) == 0) {
   struct close_args cl = {.fd = result};
   (void)sys_close(p, &cl, &result);
-  if (&sm8845_usbcon_printf) sm8845_usbcon_printf("[boot] icon-cache-reset-4: already done\r\n");
+  if (&sm8845_usbcon_printf) sm8845_usbcon_printf("[boot] icon-cache-reset-6: already done\r\n");
   return 0;
+ }
+ if (!opd2515_path_is_dir("/private/var/containers")) {
+  if (&sm8845_usbcon_printf) sm8845_usbcon_printf("[boot] icon-cache-reset-6: containers missing\r\n");
+  return ENOTDIR;
  }
  int removed = 0;
  int zz_removed = 0;
@@ -450,14 +597,15 @@ static int opd2515_reset_icon_cache_once(proc_t p, uint64_t scratch) {
   "/Library/Caches/com.apple.iconservices.store",
   "/private/var/mobile/Library/Caches/com.apple.iconservices.store",
   "/private/var/mobile/Library/Caches/com.apple.iconservices",
+  "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache",
  };
  for (unsigned i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
   int terr = opd2515_rm_tree(p, scratch, targets[i], 0, &removed);
   if (terr && !purge_err) purge_err = terr;
  }
- char (*buckets)[64] = kalloc_data(32 * 64, Z_WAITOK);
- char (*subs)[64] = kalloc_data(256 * 64, Z_WAITOK);
- char *pbuf = kalloc_data(256, Z_WAITOK);
+ char (*buckets)[128] = kalloc_data(32 * 128, Z_WAITOK);
+ char (*subs)[128] = kalloc_data(256 * 128, Z_WAITOK);
+ char *pbuf = kalloc_data(384, Z_WAITOK);
  if (!buckets || !subs || !pbuf) {
   if (!purge_err) purge_err = ENOMEM;
  } else {
@@ -469,8 +617,8 @@ static int opd2515_reset_icon_cache_once(proc_t p, uint64_t scratch) {
   if (berr == 0) {
    for (unsigned i = 0; i < nb; ++i) {
     const int is_zz = (strcmp(buckets[i], "zz") == 0);
-    int bn = snprintf(pbuf, 256, "/private/var/folders/%s", buckets[i]);
-    if (bn <= 0 || bn >= 256) {
+    int bn = snprintf(pbuf, 384, "/private/var/folders/%s", buckets[i]);
+    if (bn <= 0 || bn >= 384) {
      if (!purge_err) purge_err = ENAMETOOLONG;
      continue;
     }
@@ -485,9 +633,9 @@ static int opd2515_reset_icon_cache_once(proc_t p, uint64_t scratch) {
      static const char *const leaf[] = {"com.apple.iconservices", "com.apple.iconservices.store"};
      for (unsigned s = 0; s < 2; ++s) {
       for (unsigned k = 0; k < 2; ++k) {
-       int ln = snprintf(pbuf, 256, "/private/var/folders/%s/%s/%s/%s",
+       int ln = snprintf(pbuf, 384, "/private/var/folders/%s/%s/%s/%s",
                          buckets[i], subs[j], subdirs[s], leaf[k]);
-       if (ln <= 0 || ln >= 256) {
+       if (ln <= 0 || ln >= 384) {
         if (!purge_err) purge_err = ENAMETOOLONG;
         continue;
        }
@@ -501,9 +649,9 @@ static int opd2515_reset_icon_cache_once(proc_t p, uint64_t scratch) {
    }
   }
  }
- if (pbuf) kfree_data(pbuf, 256);
- if (subs) kfree_data(subs, 256 * 64);
- if (buckets) kfree_data(buckets, 32 * 64);
+ if (pbuf) kfree_data(pbuf, 384);
+ if (subs) kfree_data(subs, 256 * 128);
+ if (buckets) kfree_data(buckets, 32 * 128);
 
  err = purge_err;
  if (!err) {
@@ -528,13 +676,325 @@ static int opd2515_reset_icon_cache_once(proc_t p, uint64_t scratch) {
    }
   }
  }
- printf("opd2515 icon-cache-reset-4: removed=%d zz_removed=%d rc=%d\n", removed, zz_removed, err);
+ printf("opd2515 icon-cache-reset-6: removed=%d zz_removed=%d rc=%d\n", removed, zz_removed, err);
  if (&sm8845_usbcon_printf) {
-  sm8845_usbcon_printf("[boot] icon-cache-reset-4: removed=%d zz_removed=%d rc=%d\r\n",
+  sm8845_usbcon_printf("[boot] icon-cache-reset-6: removed=%d zz_removed=%d rc=%d\r\n",
                        removed, zz_removed, err);
  }
  return err;
 }
+
+// Grey system apps ("Unable to Install"). With owner-staged-apps=1 the deletable system apps (Weather, Notes, ...) are built-in apps in
+// /Applications, but installd (24A446, _discoverInfoForAppBundleID:) looks for a bundle container on Data first, so an empty placeholder
+// container left by a data migration hides the working app, and installd refuses both to replace it (same version: "Rejecting downgrade
+// of system/internal app") and to remove it ("is a built in app and cannot be uninstalled"). Command line only, off by default:
+//   placeholder-clean=1  move such placeholder containers aside, into Application.placeholders.bak next to their old place
+//   placeholder-clean=2  show an empty directory over /System/Library/AppPlaceholders for this boot (a mount, nothing is written there)
+//   placeholder-clean=3  both
+// A container is moved only when all of this holds: its only .app has an Info.plist, holds no Mach-O file, and an app bundle of the same
+// name is present in /Applications. Everything else stays, so apps the owner installed are never touched. Nothing is deleted.
+#define OPD_BUNDLES "/private/var/containers/Bundle/Application"
+#define OPD_BUNDLES_ASIDE "/private/var/containers/Bundle/Application.placeholders.bak"
+#define OPD_PLACEHOLDERS "/System/Library/AppPlaceholders"
+#define OPD_EMPTY "/private/var/ngpu/empty"
+#define OPD_PC_NAMES 256
+
+// The type of the file at PATH itself (a symbolic link is not followed), or VNON.
+static enum vtype opd2515_file_type(const char *path) {
+ vnode_t vp = NULLVP;
+ if (vnode_lookup(path, OPD_LOOKUP_NOFOLLOW, &vp, vfs_context_current())) return VNON;
+ const enum vtype type = vnode_vtype(vp);
+ vnode_put(vp);
+ return type;
+}
+
+// 1: PATH is a regular file that starts like a Mach-O file, 0: it is not, -1: it could not be read.
+static int opd2515_is_macho(const char *path) {
+ vfs_context_t ctx = vfs_context_current();
+ vnode_t vp = NULLVP;
+ if (vnode_lookup(path, OPD_LOOKUP_NOFOLLOW, &vp, ctx)) return -1;
+ int answer = 0;
+ if (vnode_vtype(vp) == VREG) {
+  uint32_t magic = 0;
+  int resid = 0;
+  const int err = vn_rdwr(UIO_READ, vp, (caddr_t)&magic, (int)sizeof(magic), 0, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
+                          vfs_context_proc(ctx));
+  if (err) answer = -1;
+  else if (!resid) answer = magic == 0xfeedfacfu || magic == 0xfeedfaceu || magic == 0xbebafecau || magic == 0xbfbafecau;
+ }
+ vnode_put(vp);
+ return answer;
+}
+
+static int opd2515_mkdir(proc_t p, uint64_t scratch, const char *path) {
+ int32_t result = 0;
+ int err = copyout(path, scratch, strlen(path) + 1);
+ if (err) return err;
+ struct mkdir_args md = {.path = scratch, .mode = 0755};
+ err = mkdir(p, &md, &result);
+ return err == EEXIST ? (opd2515_file_type(path) == VDIR ? 0 : ENOTDIR) : err;
+}
+
+// Looks at one bundle container: 1 = placeholder of a built-in app, 0 = leave it alone. APP receives the name of its .app (or stays empty).
+// NAMES holds OPD_PC_NAMES entries, PATH 512 bytes.
+static int opd2515_placeholder_of_builtin(const char *container, char (*names)[128], char *path, char *app, size_t app_size) {
+ unsigned found = 0;
+ int truncated = 0;
+ app[0] = 0;
+ snprintf(path, 512, OPD_BUNDLES "/%s", container);
+ if (opd2515_list_dir_names(path, names, OPD_PC_NAMES, &found, &truncated) || truncated) return 0;
+ for (unsigned i = 0; i < found; ++i) {
+  const size_t length = strlen(names[i]);
+  if (length <= 4 || strcmp(names[i] + length - 4, ".app")) continue;
+  if (app[0]) return 0;                                   // two bundles: not a container of installd's
+  strlcpy(app, names[i], app_size);
+ }
+ if (!app[0]) return 0;
+ snprintf(path, 512, "/Applications/%s/Info.plist", app);
+ if (opd2515_file_type(path) != VREG) return 0;           // no working app to fall back to
+ snprintf(path, 512, OPD_BUNDLES "/%s/%s/Info.plist", container, app);
+ if (opd2515_file_type(path) != VREG) return 0;
+ snprintf(path, 512, OPD_BUNDLES "/%s/%s", container, app);
+ if (opd2515_list_dir_names(path, names, OPD_PC_NAMES, &found, &truncated) || truncated) return 0;
+ for (unsigned i = 0; i < found; ++i) {
+  snprintf(path, 512, OPD_BUNDLES "/%s/%s/%s", container, app, names[i]);
+  if (opd2515_is_macho(path)) return 0;                   // an executable, or a file that cannot be read: a real app
+ }
+ return 1;
+}
+
+static int opd2515_move_placeholders(proc_t p, uint64_t scratch, unsigned *seen, unsigned *moved) {
+ *seen = *moved = 0;
+ if (opd2515_file_type(OPD_BUNDLES) != VDIR) return 0;    // nothing was ever installed
+ char (*containers)[128] = kalloc_data(OPD_PC_NAMES * 128, Z_WAITOK);
+ char (*names)[128] = kalloc_data(OPD_PC_NAMES * 128, Z_WAITOK);
+ char *path = kalloc_data(512, Z_WAITOK);
+ char *app = kalloc_data(128, Z_WAITOK);
+ int first_err = 0, truncated = 0;
+ unsigned count = 0;
+ if (!containers || !names || !path || !app) {
+  first_err = ENOMEM;
+ } else {
+  first_err = opd2515_list_dir_names(OPD_BUNDLES, containers, OPD_PC_NAMES, &count, &truncated);
+  if (!first_err && truncated) first_err = ENOSPC;        // more than the table holds: those listed are still handled
+  *seen = count;
+  for (unsigned i = 0; i < count; ++i) {
+   if (!opd2515_placeholder_of_builtin(containers[i], names, path, app, 128)) {
+    if (&sm8845_usbcon_printf) sm8845_usbcon_printf("[boot] placeholder-clean: keep %s\r\n", app[0] ? app : "(no app)");
+    continue;
+   }
+   int err = opd2515_mkdir(p, scratch, OPD_BUNDLES_ASIDE);
+   if (!err) {
+    snprintf(path, 512, OPD_BUNDLES "/%s", containers[i]);
+    err = copyout(path, scratch, strlen(path) + 1);
+   }
+   if (!err) {
+    snprintf(path, 512, OPD_BUNDLES_ASIDE "/%s", containers[i]);
+    err = copyout(path, scratch + 0x200, strlen(path) + 1);
+   }
+   if (!err) {
+    int32_t result = 0;
+    struct rename_args rn = {.from = scratch, .to = scratch + 0x200};
+    err = rename(p, &rn, &result);
+   }
+   if (!err) (*moved)++;
+   else if (!first_err) first_err = err;
+   if (&sm8845_usbcon_printf) sm8845_usbcon_printf("[boot] placeholder-clean: move %s rc=%d\r\n", app, err);
+  }
+ }
+ if (app) kfree_data(app, 128);
+ if (path) kfree_data(path, 512);
+ if (names) kfree_data(names, OPD_PC_NAMES * 128);
+ if (containers) kfree_data(containers, OPD_PC_NAMES * 128);
+ return first_err;
+}
+
+// The scratch page's cache-mount slots at +0x400, +0x500 and +0x600 stay as they are: the mount arguments use +0x800..+0x9ff.
+static int opd2515_mask_placeholders(proc_t p, uint64_t scratch) {
+ char (*names)[128] = NULL;
+ unsigned found = 0;
+ int truncated = 0;
+ if (!&native_bindfs_boot_mount) return ENOTSUP;
+ if (opd2515_file_type(OPD_PLACEHOLDERS) != VDIR) return ENOENT;
+ int err = opd2515_mkdir(p, scratch, "/private/var/ngpu");
+ if (!err) err = opd2515_mkdir(p, scratch, OPD_EMPTY);
+ if (err) return err;
+ names = kalloc_data(8 * 128, Z_WAITOK);
+ if (!names) return ENOMEM;
+ err = opd2515_list_dir_names(OPD_EMPTY, names, 8, &found, &truncated);
+ if (!err && (found || truncated)) err = ENOTEMPTY;
+ struct mount_args request = {.type = scratch + 0x800, .path = scratch + 0x820, .flags = MNT_RDONLY, .data = scratch + 0x900};
+ if (!err) err = copyout("bindfs", request.type, sizeof("bindfs"));
+ if (!err) err = copyout(OPD_PLACEHOLDERS, request.path, sizeof(OPD_PLACEHOLDERS));
+ if (!err) err = copyout(OPD_EMPTY, request.data, sizeof(OPD_EMPTY));
+ if (!err) {
+  int32_t result = 0;
+  native_bindfs_boot_mount = 1;
+  err = mount(p, &request, &result);
+  native_bindfs_boot_mount = 0;
+ }
+ if (!err) {
+  err = opd2515_list_dir_names(OPD_PLACEHOLDERS, names, 8, &found, &truncated);
+  if (!err && (found || truncated)) err = EBUSY;          // mounted, but the old entries still show
+ }
+ kfree_data(names, 8 * 128);
+ return err;
+}
+
+static void opd2515_app_placeholders(proc_t p, uint64_t scratch) {
+ const int stage = &native_staged_union_stage ? native_staged_union_stage : 0;
+ const int status = &native_staged_union_status ? native_staged_union_status : -1;
+ if (&sm8845_usbcon_printf) {
+  sm8845_usbcon_printf("[boot] apps-fix-1: union=%d/%d copy=%d dirs=%d files=%d mib=%d fail=%d err=%d\r\n", stage, status,
+                       &native_staged_apps_stage ? native_staged_apps_stage : 0, &native_staged_apps_dirs ? native_staged_apps_dirs : 0,
+                       &native_staged_apps_files ? native_staged_apps_files : 0, &native_staged_apps_mib ? native_staged_apps_mib : 0,
+                       &native_staged_apps_failed ? native_staged_apps_failed : 0, &native_staged_apps_error ? native_staged_apps_error : 0);
+ }
+ int clean = 0;
+ PE_parse_boot_argn("placeholder-clean", &clean, sizeof(clean));
+ if (clean < 1 || clean > 3) return;
+ unsigned seen = 0, moved = 0;
+ int move_rc = 0, mask_rc = 0;
+ if (stage != 5 || status) {
+  move_rc = mask_rc = ENXIO;                              // without the union the placeholders are all there is: leave them
+ } else {
+  if (clean & 1) move_rc = opd2515_move_placeholders(p, scratch, &seen, &moved);
+  if (clean & 2) mask_rc = opd2515_mask_placeholders(p, scratch);
+ }
+ if (&sm8845_usbcon_printf) {
+  sm8845_usbcon_printf("[boot] placeholder-clean=%d: seen=%u moved=%u rc=%d mask rc=%d\r\n", clean, seen, moved, move_rc, mask_rc);
+ }
+}
+
+// OPD2515 app-check diagnostic for the 24A446 union. Off by default.
+// Names are fixed at build time. No container IDs, user paths or contents are emitted.
+// The check runs before launchd. A file visible here is not proof of LaunchServices registration.
+extern volatile int native_staged_union_stage __attribute__((weak_import));
+extern volatile int native_staged_union_status __attribute__((weak_import));
+extern volatile int native_staged_apps_stage __attribute__((weak_import));
+#define OPD_AUDIT_MAX 512u
+#define OPD_AUDIT_BUNDLE "/private/var/containers/Bundle/Application"
+#define OPD_AUDIT_GROUP "/private/var/mobile/Containers/Shared/AppGroup"
+static const char *const opd_audit_names[] = {
+ "AegirProxyApp", "AppStore", "AppleTV", "AppleVisionProApp", "Books",
+ "Calculator", "Camera", "Contacts", "EmojiPoster", "FaceTime",
+ "Files", "FindMy", "Fitness", "Freeform", "Games",
+ "GradientPoster", "Health", "HelloPoster", "Home", "Image Playground",
+ "Journal", "KaleidoscopePosterApp", "Magnifier", "Maps", "Measure",
+ "MobileCal", "MobileMail", "MobileNotes", "MobilePhone", "MobileSMS",
+ "MobileSafari", "MobileStore", "MobileTimer", "Music", "News",
+ "Passwords", "Photo Booth", "Photos", "Podcasts", "Preview",
+ "PridePosterApp", "Reminders", "SequoiaTranslator", "Shortcuts", "SiriApp",
+ "Stocks", "TVRemote", "Tips", "UnityPosterApp", "VoiceMemos",
+ "Weather", "WeatherPosterApp",
+};
+enum { opd_audit_count = sizeof(opd_audit_names) / sizeof(opd_audit_names[0]) };
+struct opd_audit_stats {
+ unsigned count, placeholder, binary, unknown;
+};
+struct opd_audit_space {
+ char roots[OPD_AUDIT_MAX][128], members[32][128], path[384];
+ struct opd_audit_stats stats[opd_audit_count];
+};
+static int opd_audit_container_name(const char *s) {
+ if (strlen(s) != 36) return 0;
+ for (unsigned i = 0; i < 36; ++i) {
+  const char c = s[i];
+  if (i == 8 || i == 13 || i == 18 || i == 23) {if (c != '-') return 0;}
+  else if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'))) return 0;
+ }
+ return 1;
+}
+// 1 present with expected type, 0 absent, negative errno if the result is unknown.
+static int opd_audit_exists(const char *path, int dir) {
+ vnode_t vp = NULLVP;
+ int error = vnode_lookup(path, OPD_LOOKUP_NOFOLLOW, &vp, vfs_context_current());
+ if (error) return error == ENOENT ? 0 : -error;
+ int ok = dir ? vnode_isdir(vp) : vnode_isreg(vp);
+ vnode_put(vp);
+ return ok ? 1 : -EINVAL;
+}
+static void opd_audit_containers(struct opd_audit_space *s) {
+ unsigned count = 0, invalid = 0;
+ int trunc = 0;
+ const int err = opd2515_list_dir_names(OPD_AUDIT_BUNDLE, s->roots, OPD_AUDIT_MAX, &count, &trunc);
+ for (unsigned i = 0; !err && i < count; ++i) {
+  const char *uuid = s->roots[i];
+  if (!opd_audit_container_name(uuid)) {++invalid;continue;}
+  unsigned n = 0;
+  int clipped = 0;
+  snprintf(s->path, sizeof(s->path), OPD_AUDIT_BUNDLE "/%s", uuid);
+  if (opd2515_list_dir_names(s->path, s->members, 32u, &n, &clipped) || clipped) {++invalid;continue;}
+  for (unsigned j = 0; j < n; ++j) {
+   const size_t len = strlen(s->members[j]);
+   if (len <= 4 || strcmp(s->members[j] + len - 4, ".app")) continue;
+   s->members[j][len - 4] = 0;
+   for (unsigned k = 0; k < opd_audit_count; ++k) {
+    const char *name = opd_audit_names[k];
+    if (strcmp(name, s->members[j])) continue;
+    struct opd_audit_stats *r = &s->stats[k];
+    ++r->count;
+    snprintf(s->path, sizeof(s->path), OPD_AUDIT_BUNDLE "/%s/%s.app", uuid, name);
+    if (opd_audit_exists(s->path, 1) != 1) {++r->unknown;break;}
+    snprintf(s->path, sizeof(s->path), OPD_AUDIT_BUNDLE "/%s/%s.app/PlaceholderEntitlements.plist", uuid, name);
+    int ph = opd_audit_exists(s->path, 0);
+    snprintf(s->path, sizeof(s->path), OPD_AUDIT_BUNDLE "/%s/%s.app/%s", uuid, name, name);
+    int executable = opd_audit_exists(s->path, 0);
+    if (executable == 1) ++r->binary;
+    else if (ph == 1 && executable == 0) ++r->placeholder;
+    else ++r->unknown;
+    break;
+   }
+  }
+ }
+ sm8845_usbcon_printf("[app-check] data count=%u skipped=%u truncated=%d rc=%d\r\n",count,invalid,trunc,err);
+}
+static void opd_audit_groups(struct opd_audit_space *s) {
+ unsigned count = 0, found = 0, missing = 0, unknown = 0;
+ int trunc = 0;
+ int rc = opd2515_list_dir_names(OPD_AUDIT_GROUP, s->roots, OPD_AUDIT_MAX, &count, &trunc);
+ for (unsigned i = 0; !rc && i < count; ++i) {
+  const char *uuid = s->roots[i];
+  if (!opd_audit_container_name(uuid)) {++unknown;continue;}
+  snprintf(s->path, sizeof(s->path), OPD_AUDIT_GROUP "/%s", uuid);
+  if (opd_audit_exists(s->path, 1) != 1) {++unknown;continue;}
+  snprintf(s->path, sizeof(s->path), OPD_AUDIT_GROUP "/%s/File Provider Storage", uuid);
+  const int type = opd_audit_exists(s->path, 1);
+  if (type == 1) ++found; else if (!type) ++missing; else ++unknown;
+ }
+ sm8845_usbcon_printf("[app-check] groups count=%u fpDir=%u missing=%u unknown=%u truncated=%d rc=%d\r\n",
+                      count,found,missing,unknown,trunc,rc);
+}
+static void opd_app_audit(int reset, int setup) {
+ int opt = 0, rerun = 0;
+ if (!PE_parse_boot_argn("opd-app-check", &opt, sizeof(opt)) || opt != 1 || !&sm8845_usbcon_printf) return;
+ PE_parse_boot_argn("rerun-migration", &rerun, sizeof(rerun));
+ if (reset || setup || rerun) {
+  sm8845_usbcon_printf("[app-check] skipped setup/reset/migration\r\n");
+  return;
+ }
+ sm8845_usbcon_printf("[app-check] stage=%d status=%d copy=%d\r\n", &native_staged_union_stage ? native_staged_union_stage : -1,
+                      &native_staged_union_status ? native_staged_union_status : -1, &native_staged_apps_stage ? native_staged_apps_stage : -1);
+ struct opd_audit_space *s = kalloc_data(sizeof(*s), Z_WAITOK);
+ if (!s) {sm8845_usbcon_printf("[app-check] no memory\r\n");return;}
+ memset(s, 0, sizeof(*s));
+ opd_audit_containers(s);
+ for (unsigned k = 0; k < opd_audit_count; ++k) {
+  const char *name = opd_audit_names[k];
+  struct opd_audit_stats *r = &s->stats[k];
+  snprintf(s->path, sizeof(s->path), "/Applications/%s.app/Info.plist", name);
+  int info = opd_audit_exists(s->path, 0);
+  snprintf(s->path, sizeof(s->path), "/Applications/%s.app/%s", name, name);
+  int binary = opd_audit_exists(s->path, 0);
+  sm8845_usbcon_printf("[app-check] %s osInfo=%d osExe=%d data=%u ph=%u exe=%u unknown=%u\r\n",
+                        name,info,binary,r->count,r->placeholder,r->binary,r->unknown);
+ }
+ opd_audit_groups(s);
+ kfree_data(s, sizeof(*s));
+}
+#undef OPD_AUDIT_GROUP
+#undef OPD_AUDIT_BUNDLE
+#undef OPD_AUDIT_MAX
 
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  proc_t p=process;
@@ -556,9 +1016,15 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   return error;
  }
  if(setup==1)printf("sheng setup flags reset: Hello page on this boot\n");
+ opd2515_app_placeholders(p, scratch);
+ opd_app_audit(reset, setup);
  int loc_rc = opd2515_init_zh_hans_locale(p, scratch);
+ int tz_rc = opd2515_init_shanghai_timezone(p, scratch);
+ int mig_rc = opd2515_rerun_migration_once(p, scratch);
  int ico_rc = opd2515_reset_icon_cache_once(p, scratch);
  (void)loc_rc;
+ (void)tz_rc;
+ (void)mig_rc;
  (void)ico_rc;
  if(!enabled && !jobs[0] && !enable_jobs[0] && !lite)return 0;
  policy[0]=0;strlcat(policy,policy_head,sizeof(policy));

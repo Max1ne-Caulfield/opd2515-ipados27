@@ -1,0 +1,23 @@
+diff --git a/scripts/make-data-seed.py b/scripts/make-data-seed.py
+--- a/scripts/make-data-seed.py
++++ b/scripts/make-data-seed.py
+@@ -70,7 +70,8 @@
+                     elif src.is_file():
+                         shutil.copy2(src, dst)
+             for name in ('keybags', 'mobile/tmp', 'tmp', 'run', 'containers/Bundle',
+-                         'containers/Data/System', 'containers/Shared/SystemGroup', 'containers/Temp'):
++                         'containers/Data/System', 'containers/Data/Application',
++                         'containers/Shared/SystemGroup', 'containers/Shared/AppGroup', 'containers/Temp'):
+                 (mount / name).mkdir(parents=True, exist_ok=True)
+             (mount / 'tmp').chmod(0o1777)
+             if args.skip_setup:
+@@ -83,8 +84,7 @@
+                       dict(LockdownActivationIndicatesCloudConfigurationAvailable=False))
+                 merge(mount, 'mobile', 'com.apple.springboard', dict(BKNoWatchdogs=True,
+                       FBLaunchWatchdogExceptions={'com.apple.purplebuddy': 100.0}, MCForceShowCloudConfigurationUI=False))
+-                merge(mount, 'mobile', 'com.apple.migration', dict(LastSystemVersion=args.build,
+-                      DMUserDataDisposition=dict(SyntheticDidUpgrade=False, buildVersion=args.build)))
++                # Leave com.apple.migration.plist absent so datamigrator registers system containers on first boot.
+             for home in ('root', 'mobile'):
+                 for name in ('backboardd', '.GlobalPreferences'):
+                     merge(mount, home, name, dict(CAEnableDeepFramebuffer=False,

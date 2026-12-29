@@ -18,6 +18,7 @@ extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *native_hid_sensor_allocate(void);
 extern "C" IOService *native_hid_power_key_allocate(void);
+extern "C" IOService *native_hid_motion_allocate(unsigned kind);
 extern "C" void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
@@ -264,7 +265,39 @@ void native_hid_input_probe(void) {
                         thread_t guard=nullptr;
                         if(kernel_thread_start(digitizerPairGuard,device,&guard)==KERN_SUCCESS)thread_deallocate(guard);
                     }
-                    if(started) {
+                    unsigned hid2=0;
+                    PE_parse_boot_argn("sns-hid2",&hid2,sizeof(hid2));
+                    if(started && (hid2==1u || hid2==2u)) {
+                        // Independent interfaces: accel {0xff00,3}, gyro {0xff00,9}, orientation {0x20,0x8a}.
+                        unsigned up=0;
+                        IOService *startedMotion[4]={};
+                        for(unsigned kind=1;kind<=3;++kind) {
+                            IOService *motion=native_hid_motion_allocate(kind);
+                            bool motionAttached=false;
+                            if(motion && motion->metaCast("IOHIDDevice") && motion->init() && (motionAttached=motion->attach(resource)) && motion->start(resource)) {
+                                startedMotion[kind]=motion;
+                                up|=1u<<(kind-1);continue;
+                            }
+                            if(motionAttached)motion->detach(resource);
+                            OSSafeReleaseNULL(motion);
+                        }
+                        sensorStarted=up==7u;
+                        sm8845_usbcon_printf("[sns] motion-test-29 hid2=%u devices=0x%x/7\r\n",hid2,up);
+                        if(!sensorStarted) {
+                            for(unsigned kind=3;kind>0;--kind) {
+                                IOService *motion=startedMotion[kind];
+                                if(!motion)continue;
+                                motion->stop(resource);
+                                motion->detach(resource);
+                                motion->release();
+                            }
+                            sm8845_usbcon_printf("[sns] incomplete split, falling back to legacy HID\r\n");
+                        } else {
+                            sm8845_usbcon_printf("[hid] devices started: main=1 pwrKey=%d touchSplit=%u touch=%d sensor=1\r\n",
+                                powerKeyStarted?1:0,split,touchStarted?1:0);
+                        }
+                    }
+                    if(started && !sensorStarted) {
                         // Dedicated motion-sensor IOHIDDevice (PrimaryUsagePage=0x20, PrimaryUsage=0x73, never overwritten by digitizerPairGuard).
                         IOService *sensor=native_hid_sensor_allocate();
                         sensorStarted=sensor && sensor->metaCast("IOHIDDevice") && sensor->init() && sensor->attach(resource) && sensor->start(resource);

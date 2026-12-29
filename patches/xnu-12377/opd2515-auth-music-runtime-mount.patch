@@ -4,7 +4,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 867e0e3..f06229c 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8756,6 +8756,52 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -8756,6 +8756,53 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source), audio_point, sizeof(audio_point),
  	    "/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver", "/System/Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Info.plist",
  	    &native_gpu_addon4_stage, &native_gpu_addon4_status);
@@ -13,13 +13,14 @@ index 867e0e3..f06229c 100644
 +	 *   - /private/var/ngpu/auth/libexec -> /usr/libexec (nested MNT_UNION; no-op if merged into appsync/libexec)
 +	 *   - /private/var/ngpu/xpc          -> /System/Library/xpc (signed launchd.plist + .sig if not already mounted by bluetooth=1) */
 +	{
-+		int auth_compat = 1, store_compat = 1, music_bridge = 1;
++		int auth_compat = 1, store_compat = 1, music_bridge = 1, icon_sw_ci = 1;
 +		PE_parse_boot_argn("ios-auth-compat", &auth_compat, sizeof(auth_compat));
 +		PE_parse_boot_argn("ios-store-compat", &store_compat, sizeof(store_compat));
 +		PE_parse_boot_argn("music-bridge", &music_bridge, sizeof(music_bridge));
++		PE_parse_boot_argn("icon-sw-ci", &icon_sw_ci, sizeof(icon_sw_ci));
 +		static volatile int auth_lib_stage, auth_lib_status, auth_exec_stage, auth_exec_status;
 +		static volatile int auth_xpc_stage, auth_xpc_status;
-+		if (auth_compat != 0 || store_compat != 0 || music_bridge != 0) {
++		if (auth_compat != 0 || store_compat != 0 || music_bridge != 0 || icon_sw_ci != 0) {
 +			static const char auth_lib_source[] = "/private/var/ngpu/auth/lib", auth_lib_point[] = "/usr/lib";
 +			static const char auth_exec_source[] = "/private/var/ngpu/auth/libexec", auth_exec_point[] = "/usr/libexec";
 +			native_gpu_addon_mount(p, scratch, 0x600, auth_lib_source, sizeof(auth_lib_source),
