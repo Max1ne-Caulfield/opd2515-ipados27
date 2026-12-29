@@ -108,6 +108,7 @@ volatile uint32_t gBridgeStarted = 0;
 IOLock *gScreenLock = nullptr;
 IOLock *gScreenEventLock = nullptr;
 volatile uint32_t gScreenSeq = 0;
+volatile uint32_t gWakeInProgress = 0; // the panel is being switched on, native_legacy_panel_off still says off
 volatile uint64_t gScreenEpoch = 0;
 volatile uint64_t gScreenOffSinceAbs = 0;
 volatile uint32_t gSwapVol = 0;
@@ -127,6 +128,11 @@ thread_call_t     gAudioSleepDelayCall = nullptr;
 // lock-fallback=1 restores the kernel-side blank 650 ms after a tap. Off by default: it turns the panel
 // off behind SpringBoard's back, and every later tap then toggles the two in opposite directions.
 uint32_t          gLockFallbackEnabled = 0u;
+// Holding Power alone opens the power-off slider. The board runs as an iPad without a Home button, where iPadOS gives
+// that hold to Siri and wants Power + a volume key for the slider, so the driver reports both once the hold is long enough.
+// SpringBoard only accepts the pair when both keys go down together: Power is therefore held back until it is known
+// whether this is a tap (reported on release, as a pulse) or a hold. pwr-hold=<ms>, 0 = report Power as it comes.
+uint32_t          gPwrHoldMs = 600u;
 volatile uint32_t gPowerPressSeq = 0u;  // physical Power presses seen by the button thread
 volatile uint64_t gLockFallbackEpoch = 0ULL;
 volatile uint32_t gLockFallbackGen = 0u;
@@ -199,6 +205,7 @@ int applyScreenOffStateChecked(bool wantOff, const char *reason) {
     if (gLockFallbackCall) (void)thread_call_cancel(gLockFallbackCall);
     if (gAudioSleepDelayCall) (void)thread_call_cancel(gAudioSleepDelayCall);
     opd2515_audio_sleep_async(0);
+    __atomic_store_n(&gWakeInProgress, 1u, __ATOMIC_RELEASE);
     opd2515_backlight_prepare_wake_pct();
     bool panelOk = opd2515_dpu_panel_transition(false, epoch);
     if (!panelOk) {
@@ -207,11 +214,13 @@ int applyScreenOffStateChecked(bool wantOff, const char *reason) {
     }
     if (!panelOk) {
         opd2515_audio_sleep_async(1);
+        __atomic_store_n(&gWakeInProgress, 0u, __ATOMIC_RELEASE);
         sm8845_usbcon_printf("[btn27:%s] SCREEN ON failed (epoch=%llu)\r\n", src, static_cast<unsigned long long>(epoch));
         IOLockUnlock(gScreenLock);
         return -1;
     }
     opd2515_backlight_set_screen_off(0);
+    __atomic_store_n(&gWakeInProgress, 0u, __ATOMIC_RELEASE);
     opd2515_battery_wake_if_slow();
     opd2515_touch_set_sleep(0);
     opd2515_sensors_set_sleep(0);
@@ -460,6 +469,13 @@ void spmiButtonPollThread(void *, wait_result_t) {
     bool longPress = false;
     bool hadChord = false;
     bool suppressReleaseToggle = false;
+    bool pwrDeferred = false;      // Power is down but not reported yet
+    bool pwrChord = false;         // Power + VolUp is being reported for a hold
+    uint64_t chordUntil = 0;
+    uint64_t tapPulseTicks = 0, chordMinTicks = 0, pwrHoldTicks = 0;
+    nanoseconds_to_absolutetime(150000000ULL, &tapPulseTicks);
+    nanoseconds_to_absolutetime(1700000000ULL, &chordMinTicks);
+    nanoseconds_to_absolutetime(static_cast<uint64_t>(gPwrHoldMs) * 1000000ULL, &pwrHoldTicks);
     for (;;) {
         const uint32_t keySeq = __atomic_load_n(&gKeySeq, __ATOMIC_ACQUIRE);
         // Failed observer reads are not button releases; track physical mask separately from swapped mask.
@@ -522,7 +538,7 @@ void spmiButtonPollThread(void *, wait_result_t) {
             // If a second physical press arrives while the 45 ms artificial hold is still
             // asserted, emit an observable release edge first so SpringBoard sees two taps.
             if (prevSentMask & 2u) {
-                const uint32_t relMask = prevSentMask & ~2u;
+                const uint32_t relMask = prevSentMask & ~(pwrChord ? 6u : 2u);
                 __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
                 __atomic_add_fetch(&gButtonsInFlight, 1u, __ATOMIC_ACQ_REL);
                 if (int (*sink)(void *, uint32_t) = __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE)) {
@@ -534,6 +550,9 @@ void spmiButtonPollThread(void *, wait_result_t) {
                 IOSleep(10u);
             }
             pressedAt = now;
+            pwrChord = false;
+            synthAwaitAck = false;
+            synthHoldUntil = 0;
             minPowerHoldUntil = now + minPowerHoldTicks;
             longPress = false;
             hadChord = (mask & 0xcu) != 0u;
@@ -548,6 +567,26 @@ void spmiButtonPollThread(void *, wait_result_t) {
                 suppressReleaseToggle = true;
                 if (gAsyncWakeCall) thread_call_enter(gAsyncWakeCall);
                 else applyScreenOffState(false, "pwr-wake");
+            } else if (gPwrHoldMs != 0u && !hadChord && opd2515_backlight27_is_active() && opd2515_backlight27_ui_lit()) {
+                // Only with the screen in use: a press that wakes the tablet is reported at once, as before.
+                pwrDeferred = true;
+                minPowerHoldUntil = 0;
+            }
+        }
+        if (pwrDeferred) {
+            if (mask & 0xcu) {
+                pwrDeferred = false;            // a real pair (screenshot, slider): both keys go out together, unchanged
+            } else if (!(mask & 2u)) {
+                pwrDeferred = false;            // a tap; dropped if SpringBoard locked by itself in the meantime
+                if (opd2515_buttons_is_screen_off() == 0 && opd2515_backlight27_ui_lit()) minPowerHoldUntil = now + tapPulseTicks;
+            } else if (now - pressedAt >= pwrHoldTicks) {
+                pwrDeferred = false;
+                pwrChord = true;
+                chordUntil = now + chordMinTicks;
+                if (pwrLogCount < 20u) {
+                    ++pwrLogCount;
+                    sm8845_usbcon_printf("[btn27] pwr HOLD -> power-off slider\r\n");
+                }
             }
         }
         if (prevMask & 2u) {
@@ -587,8 +626,11 @@ void spmiButtonPollThread(void *, wait_result_t) {
         }
         prevMask = mask;
         if (__atomic_exchange_n(&gSynthPowerPulseReq, 0u, __ATOMIC_ACQ_REL) != 0u) {
-            synthAwaitAck = true;
-            synthHoldUntil = 0;
+            // With the real key down its own press wakes SpringBoard; a pulse on top would wait for its edge forever.
+            if (!(prevSentMask & 2u) && !(mask & 2u)) {
+                synthAwaitAck = true;
+                synthHoldUntil = 0;
+            }
         }
         // Guarantee a minimum 45 ms HID Consumer Power pulse so SpringBoard never drops quick taps.
         uint32_t sentMask = mask;
@@ -597,6 +639,11 @@ void spmiButtonPollThread(void *, wait_result_t) {
         }
         if (synthAwaitAck || (synthHoldUntil != 0 && now < synthHoldUntil)) {
             sentMask |= (1u << 1); // OR power without stomping volume bits
+        }
+        if (pwrDeferred) sentMask &= ~2u;
+        if (pwrChord) {
+            if ((mask & 2u) || now < chordUntil) sentMask |= 6u;
+            else pwrChord = false;
         }
         // Forward both edges unchanged, including a shutdown hold and volume chords.
         // Only update prevSentMask on confirmed delivery; after 5 rapid retries, back off
@@ -637,7 +684,8 @@ void spmiButtonPollThread(void *, wait_result_t) {
                 __atomic_sub_fetch(&gButtonsInFlight, 1u, __ATOMIC_ACQ_REL);
             }
         }
-        const bool anyHeld = (mask != 0u) || (sentMask != 0u) || synthAwaitAck ||
+        // pendingChange: take the confirming sample after 8 ms, not after the 25 ms dark-screen wait, or a quick tap is missed.
+        const bool anyHeld = (mask != 0u) || (sentMask != 0u) || synthAwaitAck || pendingChange ||
                              (synthHoldUntil != 0 && now < synthHoldUntil);
         if (!anyHeld) __atomic_store_n(&gKeyDone, keySeq, __ATOMIC_RELEASE);
         if (!anyHeld && opd2515_buttons_is_screen_off() != 0 && opd2515_pmic_keys_armed()) {
@@ -737,6 +785,10 @@ int opd2515_buttons_is_sleep_paced(void) {
     uint64_t ns = 0ULL;
     absolutetime_to_nanoseconds(now - since, &ns);
     return (ns >= 3000ULL * NSEC_PER_MSEC) ? 1 : 0;
+}
+
+int opd2515_buttons_wake_in_progress(void) {
+    return __atomic_load_n(&gWakeInProgress, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
 }
 
 void opd2515_buttons_set_screen_off(int off, const char *reason) {
@@ -869,7 +921,10 @@ void opd2515_input_bridge_start(void) {
     unsigned lockFallback = 0u;
     (void)PE_parse_boot_argn("lock-fallback", &lockFallback, sizeof(lockFallback));
     gLockFallbackEnabled = lockFallback ? 1u : 0u;
-    sm8845_usbcon_printf("[btn27] lockwake-fix-1 active, lock-fallback=%u\r\n", gLockFallbackEnabled);
+    sm8845_usbcon_printf("[btn27] lockwake-fix-2 active, lock-fallback=%u\r\n", gLockFallbackEnabled);
+    unsigned pwrHold = gPwrHoldMs;
+    if (PE_parse_boot_argn("pwr-hold", &pwrHold, sizeof(pwrHold))) gPwrHoldMs = pwrHold == 0u ? 0u : pwrHold < 300u ? 300u : pwrHold > 3000u ? 3000u : pwrHold;
+    sm8845_usbcon_printf("[btn27] power-fix-2 active, pwr-hold=%u ms\r\n", gPwrHoldMs);
     unsigned dynvol = 1u;
     (void)PE_parse_boot_argn("opd-dynvol", &dynvol, sizeof(dynvol));
     __atomic_store_n(&gDynamicVol, dynvol ? 1u : 0u, __ATOMIC_RELEASE);

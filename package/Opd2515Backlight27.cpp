@@ -27,6 +27,7 @@ void opd2515_backlight_prepare_wake_pct(void);
 void opd2515_backlight_request_lock_fade(void);
 int opd2515_backlight27_is_active(void);
 int opd2515_backlight27_ui_lit(void);
+int opd2515_buttons_wake_in_progress(void);
 uint32_t opd2515_backlight27_requests(void);
 void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern volatile uint32_t native_legacy_panel_off;
@@ -42,6 +43,10 @@ int gLastPct = 55;
 int gSteadyPct = 55;
 int gPendingDropPct = 0;
 bool gFadeInProgress = false;
+// screenTransitionWork is running. XNU may run a plain thread call on several threads at once: a second run used to
+// take the wake request away from the run that was still fading, which then turned the panel off behind SpringBoard.
+bool gScreenWorkRunning = false;
+bool gOwnOff = false; // screenTransitionWork itself is switching the panel off
 uint64_t gPendingDropAbs = 0;
 uint64_t gWakeIgnoreDimUntil = 0;
 uint32_t gRequests = 0;
@@ -81,12 +86,20 @@ void trackSteadyPctLocked(int pct, uint64_t now) {
 }
 
 void screenTransitionWork(thread_call_param_t, thread_call_param_t) {
+    IOLockLock(gLock);
+    if (gScreenWorkRunning) {
+        IOLockUnlock(gLock);
+        return; // The run in progress picks the request up: it only ends, under gLock, with nothing pending.
+    }
+    gScreenWorkRunning = true;
+    IOLockUnlock(gLock);
     for (;;) {
         IOLockLock(gLock);
         const int32_t want = gPendingOff;
         gPendingOff = -1;
         gFadeInProgress = (want == 1);
         const int startPct = gLastPct > 0 ? gLastPct : (gSteadyPct > 0 ? gSteadyPct : 55);
+        if (want != 0 && want != 1) gScreenWorkRunning = false;
         IOLockUnlock(gLock);
         if (want != 0 && want != 1) break;
         if (want == 1) {
@@ -130,9 +143,13 @@ void screenTransitionWork(thread_call_param_t, thread_call_param_t) {
             IOLockLock(gLock);
             gFadeInProgress = false;
             const bool wakeAfterFade = (gPendingOff == 0);
+            gOwnOff = !aborted && !wakeAfterFade;
             IOLockUnlock(gLock);
             if (aborted || wakeAfterFade) continue;
             opd2515_buttons_set_screen_off(1, "bl");
+            IOLockLock(gLock);
+            gOwnOff = false;
+            IOLockUnlock(gLock);
         } else {
             opd2515_buttons_set_screen_off(0, "bl");
         }
@@ -143,7 +160,7 @@ void scheduleScreenStateLocked(int wantOff) {
     gPendingOff = wantOff ? 1 : 0;
 }
 
-// Runs kBlankRecheckMs after a deferred blank. Any later non-zero request or screen transition has
+// Runs kBlankRecheckMs after a deferred blank. Any later non-zero request or screen-off has
 // cleared the flag, so a flag still set means SpringBoard really is asleep.
 void blankRecheckWork(thread_call_param_t, thread_call_param_t) {
     bool enterWork = false;
@@ -253,8 +270,9 @@ public:
         maybePromotePendingDropLocked(now);
         if (pct == 0) {
             const uint32_t offNow = __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE);
-            if (!offNow && now < gWakeIgnoreDimUntil) {
+            if ((!offNow && now < gWakeIgnoreDimUntil) || (offNow && gPendingOff != 0 && opd2515_buttons_wake_in_progress())) {
                 // Possibly a stale pct==0 from before the wake: do not blank now, look again later.
+                // The same while the panel is still coming up: "off" is about to become untrue.
                 __atomic_store_n(&gUiLit, 0u, __ATOMIC_RELEASE);
                 if (!gBlankDeferred && gBlankRecheckCall) {
                     gBlankDeferred = true;
@@ -331,6 +349,7 @@ extern "C" void opd2515_backlight_publish(int pct) {
 extern "C" void opd2515_backlight_prepare_wake_pct(void) {
     if (!gLock) return;
     IOLockLock(gLock);
+    if (gPendingOff == 1) gPendingOff = -1; // queued before this wake; one that comes in from here on is newer and stays
     const int restore = gSteadyPct >= 5 ? gSteadyPct : 55;
     gLastPct = restore;
     gPendingDropPct = 0;
@@ -357,9 +376,10 @@ extern "C" void opd2515_backlight_set_screen_off(int off) {
     if (!gLock) return;
     const uint64_t now = mach_absolute_time();
     IOLockLock(gLock);
-    gBlankDeferred = false;
-    // Direct screen transition supersedes any stale queued opposite request.
-    if (gPendingOff == (off ? 0 : 1)) {
+    if (off) gBlankDeferred = false; // A wake keeps it: the blank may have come in while the panel was coming up.
+    // A blank by the driver (cover, fallback) supersedes a queued wake. Not when this is SpringBoard's own blank: a wake
+    // queued by now is newer. For a wake the stale opposite request is dropped at its start, in prepare_wake_pct.
+    if (off && gPendingOff == 0 && !gOwnOff) {
         gPendingOff = -1;
     }
     int targetPct = 0;
@@ -367,7 +387,9 @@ extern "C" void opd2515_backlight_set_screen_off(int off) {
         maybePromotePendingDropLocked(now);
         uint64_t grace = 0;
         nanoseconds_to_absolutetime(250000000ULL, &grace);
-        gManualOffUntil = now + grace;
+        // The grace time is for a blank the driver did on its own (cover, fallback), while brightness values of the lit
+        // screen may still arrive. After SpringBoard's own 0 the next non-zero value is a real wake and must not be dropped.
+        gManualOffUntil = __atomic_load_n(&gUiLit, __ATOMIC_ACQUIRE) ? now + grace : 0ULL;
         gWakeIgnoreDimUntil = 0ULL;
     } else {
         gManualOffUntil = 0ULL;
