@@ -8,13 +8,13 @@
 
 Clean-room open-source **UniXNU Format-2** device repository for booting native **iPadOS 27.0.1 (`24A446`, arm64e, XNU `12377.121.6`)** on **OPPO Pad Mini (`OPD2515` / `OP6548L1`, Qualcomm Snapdragon 8 Gen 5 `SM8845P`, 12 GiB RAM / 256–512 GiB UFS 4.0)** with 100% non-destructive Android 16 dual-boot.
 
-**Status: Wi-Fi 7 / AirDrop / Bluetooth / Audio / GPU / Touch working · Apple ID sign-in in live testing · Wave 4+5 merged to main**
+**Status: Wi-Fi 7 / AirDrop / Bluetooth / Audio / GPU / Touch  / Lock & Power working · Apple ID sign-in in live testing  · Wave 4+5 merged to main**
 
 ## 中文简介
 
 这是将原生 iPadOS 27.0.1（24A446）移植到 OPPO Pad Mini（OPD2515，SM8845P）的 clean-room UniXNU Format-2 设备仓库，Android 16 双系统无损共存，不分发 Apple IPSW、预编译内核或厂商固件。
 
-**当前状态：Wi-Fi 7 / AirDrop / 蓝牙 / 音频 / GPU / 触控已通 · Apple ID 登录实测中 · Wave 4+5 已合并到 main**
+**当前状态：Wi-Fi 7 / AirDrop / 蓝牙 / 音频 / GPU / 触控 / 锁屏与电源键已通 · Apple ID 登录实测中 · Wave 4+5 已合并到 main**
 
 **硬件状态概览（已通 Working）：**
 
@@ -23,6 +23,9 @@ Clean-room open-source **UniXNU Format-2** device repository for booting native 
 - Adreno 829 GPU
 - 120Hz 显示
 - 触控与按键
+- 多任务手势
+- 锁屏与关机
+- 图标渲染
 - Wi-Fi 7
 - 蓝牙 5.4
 - 双扬声器与双麦
@@ -34,7 +37,7 @@ Clean-room open-source **UniXNU Format-2** device repository for booting native 
 - 约 10GiB 全内存
 - 硬件深睡与单点唤醒
 - 传感器与自动旋转
-- 图标渲染与中文区域
+- 中文区域
 
 **进行中的工作：**
 
@@ -95,7 +98,7 @@ Other signs are `disk2: device is not ready.` and `accountsd` crashing again and
 
 ---
 
-## Current Hardware Status (2026-12-28, Real Device)
+## Current Hardware Status (2026-12-29, Real Device)
 
 ### Wave 4+5 Daily-Driver Stack (iPadOS 27.0.1 `24A446`)
 
@@ -113,7 +116,7 @@ Other signs are `disk2: device is not ready.` and `accountsd` crashing again and
 | **Bluetooth 5.4** | Working | WCN7750 Orne 3.2 Mbaud + Skywalk `UART.SK` + `/dev/cu.BLTH` |
 | **Audio** | Working | ADSP AudioReach MI2S1 + dual `TFA9866` stereo speakers + `WCD9378` dual microphones + `ShengAudio.driver` with 60 ms low-latency ring and partial-period drain for lock/keyboard system sounds |
 | **Sensors & Auto-Rotation** | Testing | Private `OPDSNSR1` registry (`/odm/etc/sensor/` + persist), Apple Vendor Motion `0xFF0C` (`0x64..0x6A`) Report 6 alongside Tilt Report 5 (independent delivery tracking) |
-| **Icon Rendering & Locale** | Testing | `iconservicesagent` forced to CPU software rendering (`FORCE_SOFTWARE_RENDERER=1`, `CI_ENABLE_METAL_GPU=0`) with bounded-depth symlink-safe icon cache purge; `zh-Hans-CN` default locale seed |
+| **Icon Rendering & Locale** | Working | `iconservicesagent` forced to CPU software rendering (`FORCE_SOFTWARE_RENDERER=1`, `CI_ENABLE_METAL_GPU=0`) with bounded-depth symlink-safe icon cache purge; `zh-Hans-CN` default locale seed |
 | **Battery, Power & Pencil** | Working | PMIC-GLINK battery/charging/USB-C UCSI, 67W SuperVOOC & 80% limit hooks, OPPO Pencil charger (`0x5806`) |
 | **Thermal & Frequency** | Working | SCMI EPSS CPU frequency governor + 49-channel TSENS & shell NTC thermal management (yields PSCI mode to `Opd2515Sleep`) |
 | **Crypto / Media / Overlays** | Working | SoftwareAES, Iris VPU / VideoToolbox hooks, AppleAuthStore / MusicBridge / AppSync overlays |
