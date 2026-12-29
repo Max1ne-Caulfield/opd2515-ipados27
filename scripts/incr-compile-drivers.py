@@ -1,15 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""
-Cloud Mac helper for next-fix-3:
-  Mode 'drivers': incrementally compiles BootWatchdogPolicy.o + the 4 modified C++ files
-                  (NativeHidInput + PAC vtable bindings, HidInputProbe, Opd2515InputBridge,
-                  Opd2515Sensors), audits objects, and updates libShengSourceStorage.a and
-                  libNativeLegacyDisplay.late.a in place without touching unrelated objects.
-  Mode 'gate':    verifies kernel-staged.macho static anti-brick invariants.
-  Mode 'userland': builds arm64e libunixnu_apple_auth_store.dylib (4K pagesize) and merges/signs
-                   org.unixnu.sapd.plist (512 MiB) into xpc/launchd.plist from existing addon.
-"""
+# Cloud Mac helper for next-fix-3:
+#   Mode 'drivers': incrementally compiles BootWatchdogPolicy.o + the 4 modified C++ files
+#                   (NativeHidInput + PAC vtable bindings, HidInputProbe, Opd2515InputBridge,
+#                   Opd2515Sensors), audits objects, and updates libShengSourceStorage.a and
+#                   libNativeLegacyDisplay.late.a in place without touching unrelated objects.
+#   Mode 'gate':    verifies kernel-staged.macho static anti-brick invariants.
 import argparse
 import hashlib
 import importlib.util
