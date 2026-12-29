@@ -177,6 +177,16 @@ kernel_args = [
   "touchprobe=2", "touchspi=20", "touch-hid=1", "buttons=1", "opd-dynvol=1",
 ]
 
+# RamBlock never initialises a blank SHNGDATA store, or one made for another Data seed, by itself: it keeps it (state 7) and
+# the desktop stays black. The first boot on a new p16, or after a new Data seed, needs data-reset once. This adds a separate
+# menu entry for it. The entry asks first, Cancel is preselected, and the countdown never starts it. Do not put data-reset in
+# kernel_args: that would erase iPadOS Data on every boot.
+[payload.install]
+title = "Install and boot (erases iPadOS Data)"
+confirm = "Erase iPadOS Data and start over?"
+confirm_titles = ["Erase Data, skip Setup", "Erase Data, show Setup"]
+confirm_args = ["data-reset=1", "data-reset=2"]
+
 [payload.runtime]
 tool = "scripts/build-boot-runtime.py"
 target = "ios27"
@@ -270,6 +280,9 @@ unixnu = "../UniXNU"
 "ipados-17.7.11-21H461" = "opd2515_ipados17_defconfig"
 
 # Optional arm64 fallback profile for bring-up comparison if EL1 PAC requires extra work.
+[os_overrides."ipados-17.7.11-21H461"]
+remove = ["payload.install"]   # this profile has no RamBlock
+
 [os_overrides."ipados-17.7.11-21H461".components]
 include = [
   "ArmDTPlatform",
