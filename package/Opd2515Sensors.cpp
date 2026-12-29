@@ -249,6 +249,9 @@ struct SensorState {
     // Pinned sensor registry archive loaded lazily from VFS (/private/var/ngpu/firmware/sensors_registry.bin)
     uint8_t *regBlob;
     uint64_t regBlobSize;
+    uint32_t regFailStage;   // last logged failure: 0 = none, 1 = open, 2 = read/magic
+    int      regFailErr;
+    uint64_t regFailSize;
 
     // Large static-lifetime working buffers (keeps all function stack frames <= 300 B!)
     uint8_t frpcData[kFrpcReadMax];
@@ -1241,6 +1244,15 @@ static uint32_t handleAppsStd(uint32_t method, const uint8_t *const *p, const ui
     return frpcEnc(gSns->frpcRetEnc, sizeof(gSns->frpcRetEnc), pp, sz, nout < 4u ? nout : 4u);
 }
 
+// The auto-start thread retries once a second until the archive is there. Log a failure once, and again only when it changes.
+static bool regFailureIsNew(uint32_t stage, int err, uint64_t sz) {
+    if (gSns->regFailStage == stage && gSns->regFailErr == err && gSns->regFailSize == sz) return false;
+    gSns->regFailStage = stage;
+    gSns->regFailErr = err;
+    gSns->regFailSize = sz;
+    return true;
+}
+
 static void loadRegArchiveIfNeeded() {
     if (!gSns || gSns->regBlob) return;
     void *hdl = nullptr;
@@ -1256,8 +1268,10 @@ static void loadRegArchiveIfNeeded() {
         if (hdl) { opd2515_vfs_fw_close(hdl); hdl = nullptr; }
     }
     if (!usedPath) {
-        sm8845_usbcon_printf("[sns] VFS open sensors_registry.bin failed (last err=%d sz=%llu)\r\n",
-                             err, (unsigned long long)sz);
+        if (regFailureIsNew(1u, err, sz)) {
+            sm8845_usbcon_printf("[sns] VFS open sensors_registry.bin failed (last err=%d sz=%llu)\r\n",
+                                 err, (unsigned long long)sz);
+        }
         return;
     }
     uint8_t *buf = static_cast<uint8_t *>(IOMallocData(static_cast<vm_size_t>(sz)));
@@ -1269,7 +1283,9 @@ static void loadRegArchiveIfNeeded() {
     opd2515_vfs_fw_close(hdl);
     if (err != 0 || memcmp(buf, "OPDSNSR1", 8) != 0) {
         IOFreeData(buf, static_cast<vm_size_t>(sz));
-        sm8845_usbcon_printf("[sns] VFS read/magic failed (err=%d)\r\n", err);
+        if (regFailureIsNew(2u, err, sz)) {
+            sm8845_usbcon_printf("[sns] VFS read/magic failed (err=%d)\r\n", err);
+        }
         return;
     }
     gSns->regBlob = buf;
@@ -2117,6 +2133,9 @@ static void snsAutoStartThread(void *, wait_result_t) {
             }
         }
         break;
+    }
+    if (gSns && !gSns->regBlob && gSns->regFailStage != 0u) {
+        sm8845_usbcon_printf("[sns] auto-start: gave up waiting for sensors_registry.bin, sensors stay off this boot\r\n");
     }
     thread_terminate(current_thread());
 }
