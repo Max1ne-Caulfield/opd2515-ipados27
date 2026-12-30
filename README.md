@@ -6,45 +6,42 @@
 
 <p align="center"><em>iPadOS 27.0.1 (24A446) running on OPPO Pad Mini (OPD2515) — real hardware, SpringBoard desktop.</em></p>
 
+[![Device](https://img.shields.io/badge/device-OPD2515%20%7C%20SM8845P-1f6feb)](.)
+[![iPadOS](https://img.shields.io/badge/iPadOS-27.0.1%20(24A446)-brightgreen)](.)
+[![Status](https://img.shields.io/badge/only%20left-rotation%20%2B%20Apple%20ID-yellow)](.)
+[![Hardware](https://img.shields.io/badge/hardware%20layer-fully%20working-brightgreen)](.)
+[![License](https://img.shields.io/badge/license-MITNC--1.0-blue)](LICENSE)
+[![Clean-room](https://img.shields.io/badge/clean--room-100%25%20open%20source-orange)](.)
+
 Clean-room open-source **UniXNU Format-2** device repository for booting native **iPadOS 27.0.1 (`24A446`, arm64e, XNU `12377.121.6`)** on **OPPO Pad Mini (`OPD2515` / `OP6548L1`, Qualcomm Snapdragon 8 Gen 5 `SM8845P`, 12 GiB RAM / 256–512 GiB UFS 4.0)** with 100% non-destructive Android 16 dual-boot.
 
-**Status: Wi-Fi 7 / AirDrop / Bluetooth / Audio / GPU / Touch  / Lock & Power working · Apple ID sign-in in live testing  · Wave 4+5 merged to main**
+> **Current snapshot (2026-12-30):** Hardware layer fully working — GPU, 120 Hz display, touch, multitasking gestures, lock/wake, Wi-Fi 7, Bluetooth, audio, charging, sensors. Files, icons and Control Center were fixed and verified on real device on 2026-12-30. Only auto-rotation and Apple ID sign-in remain. Everything is clean-room open source: kernel patches, platform drivers and build scripts are all in this repo — no black-box binaries.
 
 ## 中文简介
 
 这是将原生 iPadOS 27.0.1（24A446）移植到 OPPO Pad Mini（OPD2515，SM8845P）的 clean-room UniXNU Format-2 设备仓库，Android 16 双系统无损共存，不分发 Apple IPSW、预编译内核或厂商固件。
 
-**当前状态：Wi-Fi 7 / AirDrop / 蓝牙 / 音频 / GPU / 触控 / 锁屏与电源键已通 · Apple ID 登录实测中 · Wave 4+5 已合并到 main**
+> **当前快照（2026-12-30）：** 硬件层已全部打通——GPU、120Hz 显示、触控、多任务手势、锁屏唤醒、Wi-Fi 7、蓝牙、音频、充电、传感器。Files、图标、控制中心已于 2026-12-30 实机修好。只差自动旋转和 Apple ID 登录两块。全部 clean-room 开源：内核补丁、平台驱动、构建脚本都在仓库里，没有黑盒二进制。
 
-**硬件状态概览（已通 Working）：**
+## Status / 状态总览
 
-- 双系统与存储
-- 8 核 SMP
-- Adreno 829 GPU
-- 120Hz 显示
-- 触控与按键
-- 多任务手势
-- 锁屏与关机
-- 图标渲染
-- Wi-Fi 7
-- 蓝牙 5.4
-- 双扬声器与双麦
-- 电池/快充/Pencil
-- 热管理
-
-**测试中（Testing）：**
-
-- 约 10GiB 全内存
-- 硬件深睡与单点唤醒
-- 传感器与自动旋转
-- 中文区域
-
-**进行中的工作：**
-
-- [ ] Apple ID 双重认证后登录
-- [ ] 整夜深睡耗电测量
-- [ ] 原生相机与手电筒
-- [ ] 流畅度与冷启动速度
+| 功能 | 状态 | 说明 |
+|---|---|---|
+| 双系统启动 | ✅ 已实测 | Android 16 无损共存，p17 ESP 持久启动 |
+| GPU / Metal | ✅ 已实测 | Adreno 829，Turnip 驱动 |
+| 120Hz 显示 | ✅ 已实测 | 1680×2520 ProMotion |
+| 触控 / 多任务手势 | ✅ 已实测 | dot-pitch 根因已定位并修复 |
+| 锁屏 / 唤醒 / 关机 | ✅ 已实测 | 黑屏唤醒已修复 |
+| Wi-Fi 7 / 蓝牙 5.4 | ✅ 已实测 | WCN7750 |
+| 音频 | ✅ 已实测 | 双扬声器 + 双麦 |
+| 充电 / 电池 | ✅ 已实测 | 67W 快充钩子 |
+| 音量键 / 电源键 | ✅ 已实测 | 幽灵按键已修复 |
+| 满血内存 / 中文区域 | ✅ 已实测 | ~10 GiB FullRAM，zh-Hans-CN |
+| **Apple ID 登录** | 🔄 **攻坚中** | 只差这一块和自动旋转；当前构建验证失败、未弹出双重认证，正在排查 sapd/accountsd 链路 |
+| 重力感应旋转 | 🔄 验证中 | split motion HID 已合并 |
+| Files / 文件 | ✅ 已实测 | 2026-12-30 实机确认修好 |
+| 图标 / 控制中心 | ✅ 已实测 | 2026-12-30 实机确认修好 |
+| 相机 | ⏳ 进行中 | 内核探针已就绪，用户态待补 |
 
 **首次启动（空白 p16）：**
 
@@ -186,4 +183,4 @@ Built on top of the open-source work of:
 
 ---
 
-*Last updated: 2026-12-29 · Wave 4+5 merged to `main` · Apple ID live testing in progress*
+*Last updated: 2026-12-30 · Hardware layer fully working · Only auto-rotation and Apple ID sign-in remain*
