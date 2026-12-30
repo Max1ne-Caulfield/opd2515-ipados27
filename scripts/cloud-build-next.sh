@@ -29,8 +29,16 @@ if [ ! -d "${ROOT}.v2-orig" ]; then
 fi
 
 chmod -R u+w "$TREE/kits/opd2515" "$TREE/build/native-legacy-display" "$TREE/build/sheng-source-storage" "$TREE/.cache/xnu-work/bsd" 2>/dev/null || true
-rm -rf "$OUT_DIR"
+rm -rf "$OUT_DIR/userland"
 mkdir -p "$OUT_DIR/kernel" "$OUT_DIR/userland" /tmp/lockwake-build
+
+if [ -f "$OUT_DIR/kernel/kernel-staged.macho" ] && [ "${FORCE_KERNEL_REBUILD:-0}" != "1" ] && \
+   python3 "$REPO_DIR/scripts/incr-compile-drivers.py" gate --kernel "$OUT_DIR/kernel/kernel-staged.macho" >/dev/null 2>&1; then
+  echo "[1-5/7] Reusing already-built & gate-verified $OUT_DIR/kernel/kernel-staged.macho"
+  python3 "$REPO_DIR/scripts/incr-compile-drivers.py" gate --kernel "$OUT_DIR/kernel/kernel-staged.macho"
+else
+  rm -rf "$OUT_DIR/kernel"
+  mkdir -p "$OUT_DIR/kernel"
 
 echo "[1/7] Installing 6 merged package/* sources into $TREE/kits/opd2515 ..."
 for f in BootWatchdogPolicy.c HidInputProbe.cpp NativeHidInput.cpp Opd2515InputBridge.cpp Opd2515MotionHid.h Opd2515Sensors.cpp; do
@@ -258,6 +266,7 @@ rm -f "$OUT_DIR/kernel/kernel.macho"
 
 python3 "$REPO_DIR/scripts/incr-compile-drivers.py" gate --kernel "$OUT_DIR/kernel/kernel-staged.macho"
 rm -f "$OUT_DIR/kernel/kernel.json" "$OUT_DIR/kernel/kernel.map.json"
+fi
 
 echo "[6/7] Building updated libunixnu_apple_auth_store.dylib & 512 MiB launchd.plist overlay ..."
 BASE_ADDON=""

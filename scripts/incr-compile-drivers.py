@@ -463,11 +463,13 @@ def do_userland(unixnu: Path, src_pack: Path, base_addon: Path, out_dir: Path):
     data = plistlib.loads(existing)
     for dname, dbase in (
         ("anisetted", src_pack / "tools/apple-auth-store/anisetted"),
-        ("corefp-helper", src_pack / "tools/corefp-helper/daemons"),
         ("sapd", src_pack / "tools/apple-auth-store/sapd"),
     ):
         fname = f"org.unixnu.{dname}.plist"
-        job = plistlib.loads((dbase / fname).read_bytes())
+        pfile = dbase / fname
+        if not pfile.is_file():
+            continue
+        job = plistlib.loads(pfile.read_bytes())
         job["ProgramArguments"][0] = f"/usr/libexec/unixnu-{dname}"
         if dname == "sapd":
             assert job["JetsamProperties"]["InactiveHardMemoryLimit"] == 512
