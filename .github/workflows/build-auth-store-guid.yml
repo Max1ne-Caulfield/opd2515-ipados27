@@ -1,0 +1,91 @@
+name: Build OPD2515 Store GUID-Align Auth Runtime
+
+on:
+  push:
+    branches:
+      - port/store-guid-align
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+jobs:
+  build-auth-store-guid:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Select Xcode SDK
+        run: |
+          if [ -d /Applications/Xcode_26.6.app/Contents/Developer ]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Ensure cmake and ninja
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then brew install cmake; fi
+          if ! command -v ninja >/dev/null 2>&1; then brew install ninja; fi
+          cmake --version
+          ninja --version
+
+      - name: Build libunixnu_apple_auth_store.dylib (arm64e, 4K pagesize)
+        run: |
+          python3 tools/apple-auth-store/scripts/build-compat.py \
+            --output build/compat \
+            --target arm64e-apple-ios27.0 \
+            --pagesize 4096
+
+      - name: Build unixnu-anisetted (arm64e, 4K pagesize)
+        run: |
+          python3 tools/apple-auth-store/scripts/build-anisetted.py \
+            --output build/anisetted/unixnu-anisetted \
+            --sign \
+            --cache-dir build/anisetted-deps \
+            --target arm64e-apple-ios27.0 \
+            --pagesize 4096
+
+      - name: Verify binaries, CDHashes, and GUID-align markers
+        run: |
+          set -euo pipefail
+          DYLIB=build/compat/lib/libunixnu_apple_auth_store.dylib
+          ANIS=build/anisetted/unixnu-anisetted
+          codesign --verify --strict --verbose=2 "$DYLIB"
+          codesign --verify --strict --verbose=2 "$ANIS"
+          lipo -info "$DYLIB" "$ANIS"
+          shasum -a 256 "$DYLIB" "$ANIS"
+          python3 - "$DYLIB" "$ANIS" <<'PY'
+          import pathlib, sys
+          d = pathlib.Path(sys.argv[1]).read_bytes()
+          a = pathlib.Path(sys.argv[2]).read_bytes()
+          for m in [b"store alignment mode=", b"uniqueDeviceIdentifier", b"uniqueDeviceId", b"deviceGUID", b"/health", b"store_align"]:
+              assert m in d, f"missing marker in dylib: {m!r}"
+          for m in [b"store_guid", b"store_align", b"/private/var/db/unixnu-auth/store_align.txt"]:
+              assert m in a, f"missing marker in anisetted: {m!r}"
+          print("ALL MARKERS VERIFIED OK")
+          PY
+          cat build/compat/report.json
+          cat build/anisetted/anisetted-report.json
+
+      - name: Upload built auth binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2515-store-guid-auth
+          path: |
+            build/compat/lib/libunixnu_apple_auth_store.dylib
+            build/compat/report.json
+            build/anisetted/unixnu-anisetted
+            build/anisetted/anisetted-report.json
+          if-no-files-found: error
+          retention-days: 7
