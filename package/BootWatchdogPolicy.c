@@ -59,11 +59,11 @@ static const char lite_jobs[]=
  // wrote its power database, BackgroundShortcutRunner 0.3 to 0.5 all boot, duetexpertd 0.17 in Safari). Temporarily disabled to measure.
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
  "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd";
-// lite=3: daily-driver power-saving profile for Wave 4+5 with Apple ID, iCloud, App Store, and Apple Music enabled.
-// Keeps identityservicesd, adid, amsengagementd, icloud, and maild alive while still disabling CPU-hog telemetry,
-// Siri indexing, and SEP-only fairplayd.A2 (which AppleAuthStore requires disabled).
+// lite=3: daily-driver power-saving profile for Wave 4+5.
+// Keeps locationd (Wi-Fi location + CoreMotion orientation), identityservicesd, adid, amsengagementd,
+// icloud, and maild alive while still disabling CPU-hog telemetry, Siri indexing, and SEP-only daemons.
 static const char auth_lite_jobs[]=
- "com.apple.locationd,com.apple.CommCenter,"
+ "com.apple.CommCenter,"
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,"
  "com.apple.findmy.findmybeaconingd,com.apple.financed,com.apple.softwareupdateservicesd,"
  "com.apple.ndoagent,com.apple.biomesyncd,com.apple.eyereliefd,"

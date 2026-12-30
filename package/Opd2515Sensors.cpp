@@ -27,6 +27,7 @@ extern "C" int  opd2515_vfs_fw_read(void *handle, uint64_t offset, void *to, siz
 extern "C" void opd2515_vfs_fw_close(void *handle);
 extern "C" void opd2515_dpu_als_backlight_pct(int pct);
 extern "C" int  opd2515_dpu_get_backlight_pct(void);
+extern "C" int  opd2515_backlight27_is_active(void) __attribute__((weak_import));
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern "C" int  opd2515_buttons_is_screen_off(void);
 extern "C" void native_hid_motion_command(const char *arg) __attribute__((weak_import));
@@ -359,7 +360,8 @@ static void dispatchHallScreenAction(int wantOff) {
 __attribute__((noinline))
 static void processAlsReading(int32_t rawMilliLux, uint64_t tMs, const char *srcTag) {
     if (!gSns) return;
-    if (opd2515_buttons_is_screen_off()) {
+    if (opd2515_buttons_is_screen_off() ||
+        (&opd2515_backlight27_is_active && opd2515_backlight27_is_active())) {
         gSns->alsState.lastRawMilliLux = rawMilliLux;
         return;
     }
