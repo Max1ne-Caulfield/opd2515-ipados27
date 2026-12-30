@@ -1,0 +1,29 @@
+--- a/scripts/appsync/Signing.m
++++ b/scripts/appsync/Signing.m
+@@ -186,7 +186,25 @@
+             validationError = nil;
+             valid = validate(&validationError);
+         }
+-        if (error) *error = valid ? nil : (signingError ?: validationError);
++        if (error) {
++            NSError *reported = valid ? nil : (signingError ?: validationError);
++            if (!valid && signingError && validationError) {
++                // Retain the original validator's domain and code only. Its userInfo
++                // may contain private paths or account data.
++                NSMutableDictionary *info = [NSMutableDictionary dictionary];
++                if (signingError.userInfo) [info addEntriesFromDictionary:signingError.userInfo];
++                NSError *cause = [NSError errorWithDomain:validationError.domain
++                    code:validationError.code userInfo:nil];
++                if (![info objectForKey:NSUnderlyingErrorKey]) {
++                    [info setObject:cause forKey:NSUnderlyingErrorKey];
++                } else {
++                    [info setObject:cause forKey:@"org.unixnu.appsync.originalValidationError"];
++                }
++                reported = [NSError errorWithDomain:signingError.domain
++                    code:signingError.code userInfo:info];
++            }
++            *error = reported;
++        }
+     } @finally {
+         flock(lock, LOCK_UN);
+         close(lock);

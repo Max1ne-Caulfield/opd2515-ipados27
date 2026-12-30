@@ -583,6 +583,9 @@ class NativeHidInput : public IOHIDDevice {
             if(OSObject *parsed=cachedDriver->copyProperty(opd2515_motion::kParsedKey[motionKind])) {bits|=4u;parsed->release();}
             if(motionKind==opd2515_motion::kOrient)
                 if(OSObject *child=cachedDriver->copyProperty("ChildVendorMessage")) {bits|=8u;child->release();}
+            // Track property propagation to the event service, not just the HID device.
+            if(OSObject *loc=cachedDriver->copyProperty("LocationID")) {bits|=32u;loc->release();}
+            if(OSObject *def=cachedDriver->copyProperty("HIDDefaultBehavior")) {bits|=64u;def->release();}
             if(OSIterator *it=cachedDriver->getChildIterator(gIOServicePlane)) {
                 while(OSObject *client=it->getNextObject())if(client->metaCast("IOHIDEventServiceUserClient")) {bits|=16u;break;}
                 it->release();
@@ -838,7 +841,16 @@ public:
         // Request the normal generic HID event personality for this owned
         // keyboard. This is a matching property, not a client entitlement.
         // The split devices match the event driver by interface VID/PID.
-        if(!motionKind && !setProperty("HIDDefaultBehavior",true))return false;
+        // Split motion only. Compare standard HID matching and shared physical
+        // location independently. Zero preserves the existing split profile.
+        unsigned matchFlags=0;
+        if(motionKind) {
+            if(!PE_parse_boot_argn("sns-match",&matchFlags,sizeof(matchFlags)) || matchFlags>3u)
+                matchFlags=0;
+            // Board-local group 1 represents the one physical IMU.
+            if((matchFlags&2u) && !setProperty("LocationID",1ull,32))return false;
+        }
+        if((!motionKind || (matchFlags&1u)) && !setProperty("HIDDefaultBehavior",true))return false;
         if(powerKeyOnly) {
             // Dedicated Consumer Control (0x0C/0x01) service matching in-kernel
             // IOHIDEventDriver (IOProbeScore = 50000) so physical Power/Volume
@@ -871,6 +883,8 @@ public:
             if(motionKind==opd2515_motion::kOrient && PE_parse_boot_argn("sns-ts",&domain,sizeof(domain)) && domain<=2)
                 __atomic_store_n(&motionStampDomain,domain,__ATOMIC_RELAXED);
             if(!setProperty("Built-In",true) || !setProperty("ReportInterval",(unsigned long long)100000,32))return false;
+            if(matchFlags)sm8845_usbcon_printf("[hid-mot] %s match=%u requested before start\r\n",
+                opd2515_motion::kName[motionKind],matchFlags);
             if(!addEventDriverPersonality(opd2515_motion::kVendorId,opd2515_motion::kProductId[motionKind],&sMotionPersAdded[motionKind]))return false;
         } else if(sensorOnly) {
             setProperty("Built-In",true);

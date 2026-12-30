@@ -302,7 +302,7 @@ def do_drivers(tree: Path):
     # Recompiling these non-late-stripped cold-path board TUs with -Os recovers ~35-45 KiB of
     # com.apple.kernel __TEXT_EXEC so native code stays comfortably below collection __DATA
     # (0xfffffff00b834000) during XnuPrelink layout.
-    modified_stems = ("HidInputProbe", "Opd2515InputBridge", "Opd2515Sensors")
+    modified_stems = ("HidInputProbe", "Opd2515InputBridge", "Opd2515Sensors", "Opd2515Wifi")
     cold_size_stems = tuple(
         stem
         for stem in (
@@ -419,6 +419,8 @@ def do_gate(kernel_path: Path):
         b"placeholder-clean",
         b"[app-check]",
         b"sns-hid2",
+        b"sns-match",
+        b"[wifi] VHT80 fault: cap same AP/channel to HT20 on rejoin",
         b"[hid-mot]",
         b"unixnu-sapd",
         b"icon-cache-reset-6",

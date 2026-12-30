@@ -711,6 +711,24 @@ struct WifiCtrlState {
 
 WifiCtrlState gWifi;
 
+// Worker-owned, boot-local. Remember only the last AP/channel that faulted
+// after association on non-HE VHT80. Never change another AP or persist a BSSID.
+struct WifiVhtFault {
+    uint16_t mhz;
+    uint8_t ap[6];
+    bool note(bool ring, bool up, bool he, unsigned bw, uint16_t freq, const uint8_t *addr) {
+        if (!ring || !up || he || bw != 80u || freq < 4900u || freq >= 5925u) return false;
+        mhz = freq;
+        memcpy(ap, addr, sizeof(ap));
+        return true;
+    }
+    bool limit(uint16_t freq, const uint8_t *addr, bool he) const {
+        return !he && mhz != 0u && mhz == freq && memcmp(ap, addr, sizeof(ap)) == 0;
+    }
+};
+static WifiVhtFault gVhtFault = {};
+
+
 // Leaf lock only. Never hold across callbacks, formatting or hardware access.
 IOSimpleLock *gFaultLock;
 OpdWifiRecorder gFault;
@@ -5750,6 +5768,8 @@ void wifiDoConnect(const PendingConnectReq &req) {
             const bool is5gBand = (gWifi.connFreqMhz >= 4900u);
             gWifi.connVht80   = is5gBand && sec.hasVht80 && (vht80CenterFreqMhz(gWifi.connFreqMhz) != 0u);
             gWifi.connHe       = gWifi.heEnabled && sec.hasHe;
+            if (gWifi.connVht80 && gVhtFault.limit(gWifi.connFreqMhz, gWifi.connBssid, gWifi.connHe))
+                gWifi.connVht80 = false; // Existing HT20 path sets vdev, association and peer consistently.
             gWifi.connHasHeCap = sec.hasHeCap;
             gWifi.connHeCap    = { sec.heMacCap0, sec.heMacCap1, { sec.hePhyCap[0], sec.hePhyCap[1], sec.hePhyCap[2] } };
             gWifi.connHeOps    = sec.hasHeOp ? sec.heOps : 0u;
@@ -6148,6 +6168,8 @@ void recoverWifi() {
     __atomic_store_n(&gSocAsleep, false, __ATOMIC_RELEASE);   // the restarted firmware is awake
 
     IOLockLock(gWifi.lock);
+    const bool limited = gVhtFault.note(ringFaulted(), gWifi.staState == OPD_STA_UP,
+        gWifi.connHe, gWifi.connBwMhz, gWifi.connFreqMhz, gWifi.connBssid);
     const bool scanning = gWifi.scanActive || gWifi.pendScan.pending;
     const bool joining = gWifi.pendConn.pending || gWifi.staState == OPD_STA_KEYS;
     const uint32_t gen = gWifi.pendConn.pending ? gWifi.pendConn.gen : gWifi.activeConnGen;
@@ -6159,6 +6181,7 @@ void recoverWifi() {
     gWifi.scanRefresh.cancel();
     IOLockUnlock(gWifi.lock);
 
+    if (limited) sm8845_usbcon_printf("[wifi] VHT80 fault: cap same AP/channel to HT20 on rejoin\r\n");
     // Drain any sender that passed the readiness check before the fault.
     IOLockLock(gWifi.txLock);
     gWifi.dpReady = false;

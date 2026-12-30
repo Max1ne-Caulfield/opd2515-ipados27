@@ -123,7 +123,7 @@ jobs:
             UniXNU/build/opd2515-runtime-cache/gpuaddon.bin
             UniXNU/build/opd2515-runtime-cache/owner-trust.bundle
             UniXNU/build/opd2515-runtime-cache/appsync-signer
-          key: opd2515-ios27-runtime-v2-24A446-${{ inputs.core_ref }}-${{ hashFiles('device/hal/**', 'device/tools/apple-auth-store/**', 'device/tools/music-bridge/**', 'device/tools/corefp-helper/**', 'device/scripts/build-sheng-audio-hal.py', 'device/scripts/build-bluetooth-userspace.py', 'device/scripts/stage-auth-music-addon.py') }}
+          key: opd2515-ios27-runtime-v2-24A446-${{ inputs.core_ref }}-${{ hashFiles('device/patches/unixnu/*.patch', 'device/hal/**', 'device/tools/apple-auth-store/**', 'device/tools/music-bridge/**', 'device/tools/corefp-helper/**', 'device/scripts/build-sheng-audio-hal.py', 'device/scripts/build-bluetooth-userspace.py', 'device/scripts/stage-auth-music-addon.py') }}
 
       - name: Install Rust 1.98.0 + rust-src (for AdrenoMetal bridge, on cache miss)
         if: steps.runtime-cache.outputs.cache-hit != 'true'
@@ -379,7 +379,7 @@ jobs:
             UniXNU/build/opd2515-runtime-cache/gpuaddon.bin
             UniXNU/build/opd2515-runtime-cache/owner-trust.bundle
             UniXNU/build/opd2515-runtime-cache/appsync-signer
-          key: opd2515-ios27-runtime-v2-24A446-${{ inputs.core_ref }}-${{ hashFiles('device/hal/**', 'device/tools/apple-auth-store/**', 'device/tools/music-bridge/**', 'device/tools/corefp-helper/**', 'device/scripts/build-sheng-audio-hal.py', 'device/scripts/build-bluetooth-userspace.py', 'device/scripts/stage-auth-music-addon.py') }}
+          key: opd2515-ios27-runtime-v2-24A446-${{ inputs.core_ref }}-${{ hashFiles('device/patches/unixnu/*.patch', 'device/hal/**', 'device/tools/apple-auth-store/**', 'device/tools/music-bridge/**', 'device/tools/corefp-helper/**', 'device/scripts/build-sheng-audio-hal.py', 'device/scripts/build-bluetooth-userspace.py', 'device/scripts/stage-auth-music-addon.py') }}
 
       - name: Pack zero-write fastboot boot-ipados27.img and release kit
         id: bootimg
