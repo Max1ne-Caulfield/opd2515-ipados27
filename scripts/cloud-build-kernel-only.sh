@@ -261,6 +261,7 @@ UNIXNU_XNU_ARCH=arm64e UNIXNU_IOS_VERSION=27.0 \
 rm -f "$OUT_DIR/kernel/kernel.macho"
 
 python3 "$REPO_DIR/scripts/incr-compile-drivers.py" gate --kernel "$OUT_DIR/kernel/kernel-staged.macho"
+rm -f "$OUT_DIR/kernel/kernel.json" "$OUT_DIR/kernel/kernel.map.json"
 
 (
   cd "$OUT_DIR"

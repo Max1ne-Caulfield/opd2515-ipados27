@@ -6,6 +6,7 @@
 #                   Opd2515Sensors), audits objects, and updates libShengSourceStorage.a and
 #                   libNativeLegacyDisplay.late.a in place without touching unrelated objects.
 #   Mode 'gate':    verifies kernel-staged.macho static anti-brick invariants.
+from concurrent.futures import ThreadPoolExecutor
 import argparse
 import hashlib
 import importlib.util
@@ -165,6 +166,7 @@ def do_drivers(tree: Path):
             "-DNATIVE_BOOT_PROCESS_CAPTURE=1",
         ]
         bw_cmd = drv_helper.compile_command(bsd_rec, bw_src, bw_obj, includes, flags)
+    bw_cmd = [*bw_cmd, "-Os"]
     run(bw_cmd, cwd=bsd_rec["directory"])
     kernel_target.check_object(bw_obj.read_bytes(), "BootWatchdogPolicy.c")
     ss_ar = ss_out / "libShengSourceStorage.a"
@@ -211,6 +213,7 @@ def do_drivers(tree: Path):
             "-I", str(tree / ".cache/xnu-work/osfmk"),
             "-mgeneral-regs-only",
             "-I", str(kits), "-I", str(kits / "qcom"), "-I", str(out),
+            "-Os",
             *extra,
         ]
         run(cmd, cwd=r_cpp["directory"])
@@ -295,30 +298,48 @@ def do_drivers(tree: Path):
     ])
     assert any(n == "__GLOBAL__sub_I_NativeHidInput.cpp" and (k & 1) and (k & 14) for n, _, k in object_symbols(hid_late.read_bytes()))
 
-    # 2b. HidInputProbe.o, Opd2515InputBridge.o, Opd2515Sensors.o
-    for stem in ("HidInputProbe", "Opd2515InputBridge", "Opd2515Sensors"):
-        compile_cpp(kits / f"{stem}.cpp", out / f"{stem}.o")
+    # 2b. HidInputProbe.o, Opd2515InputBridge.o, Opd2515Sensors.o + cold-path board C++ TUs at -Os
+    # Recompiling these non-late-stripped cold-path board TUs with -Os recovers ~35-45 KiB of
+    # com.apple.kernel __TEXT_EXEC so native code stays comfortably below collection __DATA
+    # (0xfffffff00b834000) during XnuPrelink layout.
+    modified_stems = ("HidInputProbe", "Opd2515InputBridge", "Opd2515Sensors")
+    cold_size_stems = tuple(
+        stem
+        for stem in (
+            "Opd2515FastChg",
+            "Opd2515PenChg",
+            "Opd2515ThermalPower",
+            "Opd2515Dp",
+            "Opd2515Camera",
+            "Opd2515Usb",
+        )
+        if (kits / f"{stem}.cpp").is_file()
+    )
+    all_cpp_stems = (*modified_stems, *cold_size_stems)
+    with ThreadPoolExecutor(max_workers=min(6, len(all_cpp_stems))) as pool:
+        futs = [pool.submit(compile_cpp, kits / f"{stem}.cpp", out / f"{stem}.o") for stem in all_cpp_stems]
+        for fut in futs:
+            fut.result()
 
-    # Audit stack & MMIO invariants on OPD2515-owned objects
+    # Audit stack & MMIO invariants on all recompiled OPD2515-owned objects
+    audited_objs = [out / f"{stem}.o" for stem in all_cpp_stems if stem != "HidInputProbe"]
     audit_mod = load_mod("driver_obj_audit", tree / "scripts/driver_obj_audit.py")
     _, mmio_cnt, errs = audit_mod.audit_objects(
-        [out / "Opd2515InputBridge.o", out / "Opd2515Sensors.o"],
+        audited_objs,
         llvm_nm=str(llvm / "llvm-nm"),
         llvm_objdump=str(llvm / "llvm-objdump"),
         max_workers=4,
     )
     if errs:
         raise RuntimeError(f"driver_obj_audit FAILED: {errs}")
-    print(f"driver_obj_audit PASS (mmio={mmio_cnt})")
+    print(f"driver_obj_audit PASS ({len(audited_objs)} objects, mmio={mmio_cnt})")
 
     disp_ar = out / "libNativeLegacyDisplay.late.a"
     replace_objs = [
         hid_late,
         out / "hid-bindings.o",
         out / "hid-addresses.o",
-        out / "HidInputProbe.o",
-        out / "Opd2515InputBridge.o",
-        out / "Opd2515Sensors.o",
+        *(out / f"{stem}.o" for stem in all_cpp_stems),
     ]
     run(["xcrun", "ar", "r", disp_ar, *replace_objs], env=env_ar)
     run(["xcrun", "ranlib", disp_ar], env=env_ar)
@@ -332,23 +353,64 @@ def do_gate(kernel_path: Path):
     assert data.count(b"E1099FB1-11C7-43F5-A52C-0A28E53CB027") >= 1, "FATAL: v2 Data UUID E1099FB1 missing!"
     assert data.count(b"4A18CDA0") == 0, "FATAL: wrong Data UUID 4A18CDA0 present!"
 
-    # Check com.apple.kernel __DATA size <= 1952 KiB inside MH_FILESET (magic 0xfeedfacf, filetype 0xc)
+    # Check com.apple.kernel __DATA size <= 1952 KiB & arm_vm_init containment inside MH_FILESET
     magic, _, _, filetype, ncmds = struct.unpack_from("<5I", data, 0)
     assert magic == 0xfeedfacf and filetype == 0xc, f"Expected MH_FILESET, got filetype={filetype:#x}"
     off = 32
-    kern_data_kib = None
+    outer = {}
+    filesets = []
     for _ in range(ncmds):
         cmd, cmdsize = struct.unpack_from("<2I", data, off)
-        if cmd == 0x80000035:  # LC_FILESET_ENTRY
+        if cmd == 0x19:
+            sname = data[off + 8 : off + 24].rstrip(b"\0").decode("ascii", "replace")
+            va, vsz = struct.unpack_from("<2Q", data, off + 24)
+            outer[sname] = (va, vsz)
+        elif cmd == 0x80000035:  # LC_FILESET_ENTRY
             _, foff, entry_id_off = struct.unpack_from("<QQI", data, off + 8)
             eid = data[off + entry_id_off : data.index(b"\0", off + entry_id_off)].decode("ascii", "replace")
-            if eid == "com.apple.kernel":
-                km = macho_parse(data[foff : foff + 32_000_000])
-                for seg in km["segments"]:
-                    if seg["segname"] == "__DATA":
-                        kern_data_kib = seg["vmsize"] / 1024.0
+            filesets.append((eid, foff))
         off += cmdsize
-    assert kern_data_kib is not None and kern_data_kib <= 1952.0, f"FATAL: com.apple.kernel __DATA={kern_data_kib} KiB > 1952 KiB!"
+
+    kfo = next((fo for eid, fo in filesets if eid == "com.apple.kernel"), None)
+    assert kfo is not None and "__DATA" in outer, "FATAL: missing com.apple.kernel or outer __DATA!"
+
+    def seg_map(fo: int):
+        km = macho_parse(data[fo : fo + 32_000_000])
+        return {s["segname"]: (s["vmaddr"], s["vmsize"]) for s in km["segments"]}
+
+    ksegs = seg_map(kfo)
+    kc_va, kc_sz = outer["__DATA"]
+    kd_va, kd_sz = ksegs["__DATA"]
+    pd_va, pd_sz = ksegs["__PRELINK_DATA"]
+    kern_data_kib = kd_sz / 1024.0
+    assert kern_data_kib <= 1952.0, f"FATAL: com.apple.kernel __DATA={kern_data_kib} KiB > 1952 KiB!"
+    kext_data = []
+    for eid, fo in filesets:
+        if eid == "com.apple.kernel":
+            continue
+        sm = seg_map(fo)
+        if "__DATA" in sm and sm["__DATA"][1] > 0:
+            kext_data.append((sm["__DATA"][0], sm["__DATA"][0] + sm["__DATA"][1], eid))
+    kext_data.sort()
+    first_kext_va = kext_data[0][0] if kext_data else kc_va + kc_sz
+    assert (
+        kc_va <= kd_va
+        and kd_va + kd_sz <= first_kext_va
+        and kd_va + kd_sz <= kc_va + kc_sz
+        and kc_va <= pd_va
+        and pd_va + pd_sz <= kc_va + kc_sz
+    ), "FATAL: arm_vm_init.c:2065-2066 __DATA / __PRELINK_DATA containment violated!"
+
+    prelink_json = kernel_path.parent / "kernel.json"
+    if prelink_json.is_file():
+        info = json.loads(prelink_json.read_text())
+        pslide = int(str(info["collection_slide"]), 0)
+        critical = {pslide + addr for addr in (0xfffffe000b4424c4, 0xfffffe000ad94128, 0xfffffe000ad94e9c)}
+        stubs = [int(str(addr), 0) for group in info["stubbed"].values() for addr in group]
+        missing = sum(map(len, info["missing"].values()))
+        hits = sorted(map(hex, critical.intersection(stubs)))
+        print(f"Prelink quality gate: {len(stubs)} stubbed, {missing} missing, critical hits {hits}")
+        assert not hits and len(stubs) <= 60 and missing <= 4, f"FATAL: Prelink quality gate failed ({hits}, {len(stubs)}, {missing})"
 
     required_markers = [
         b"[btn27] lockwake-fix-2 active",
@@ -398,13 +460,19 @@ def do_userland(unixnu: Path, src_pack: Path, base_addon: Path, out_dir: Path):
     if work_xpc.exists():
         shutil.rmtree(work_xpc)
     (work_xpc / "daemons").mkdir(parents=True)
-    sapd_job = plistlib.loads((src_pack / "tools/apple-auth-store/sapd/org.unixnu.sapd.plist").read_bytes())
-    sapd_job["ProgramArguments"][0] = "/usr/libexec/unixnu-sapd"
-    assert sapd_job["JetsamProperties"]["InactiveHardMemoryLimit"] == 512
-    (work_xpc / "daemons/org.unixnu.sapd.plist").write_bytes(plistlib.dumps(sapd_job, sort_keys=False))
-
     data = plistlib.loads(existing)
-    data["LaunchDaemons"].pop("/System/Library/LaunchDaemons/org.unixnu.sapd.plist", None)
+    for dname, dbase in (
+        ("anisetted", src_pack / "tools/apple-auth-store/anisetted"),
+        ("corefp-helper", src_pack / "tools/corefp-helper/daemons"),
+        ("sapd", src_pack / "tools/apple-auth-store/sapd"),
+    ):
+        fname = f"org.unixnu.{dname}.plist"
+        job = plistlib.loads((dbase / fname).read_bytes())
+        job["ProgramArguments"][0] = f"/usr/libexec/unixnu-{dname}"
+        if dname == "sapd":
+            assert job["JetsamProperties"]["InactiveHardMemoryLimit"] == 512
+        (work_xpc / "daemons" / fname).write_bytes(plistlib.dumps(job, sort_keys=False))
+        data["LaunchDaemons"].pop("/System/Library/LaunchDaemons/" + fname, None)
     src_plist = work_xpc / "source.plist"
     src_plist.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_BINARY, sort_keys=False))
 
@@ -419,8 +487,11 @@ def do_userland(unixnu: Path, src_pack: Path, base_addon: Path, out_dir: Path):
     rep = runtime_mod.merge_launchd_cache(src_plist, work_xpc / "daemons", cache_dst, job_environment=env_map)
     rep.update(runtime_mod.sign_launchd_cache(cache_dst))
     merged = plistlib.loads(cache_dst.read_bytes())
+    for req_label in ("org.unixnu.anisetted", "org.unixnu.corefp-helper", "org.unixnu.sapd"):
+        assert f"/System/Library/LaunchDaemons/{req_label}.plist" in merged["LaunchDaemons"], f"Missing {req_label}"
     sapd_merged = merged["LaunchDaemons"]["/System/Library/LaunchDaemons/org.unixnu.sapd.plist"]
     assert sapd_merged["JetsamProperties"]["InactiveHardMemoryLimit"] == 512
+    assert (out_dir / "addon-overlay/xpc/launchd.plist.sig").is_file(), "Detached launchd.plist.sig missing!"
     cdhashes["xpc/launchd.plist"] = rep["cdhash"]
 
     meta = {

@@ -257,10 +257,15 @@ UNIXNU_XNU_ARCH=arm64e UNIXNU_IOS_VERSION=27.0 \
 rm -f "$OUT_DIR/kernel/kernel.macho"
 
 python3 "$REPO_DIR/scripts/incr-compile-drivers.py" gate --kernel "$OUT_DIR/kernel/kernel-staged.macho"
+rm -f "$OUT_DIR/kernel/kernel.json" "$OUT_DIR/kernel/kernel.map.json"
 
 echo "[6/7] Building updated libunixnu_apple_auth_store.dylib & 512 MiB launchd.plist overlay ..."
 BASE_ADDON=""
-for cand in "$ROOT/stage-out/kernel.macho.gpuaddon" "$TREE/build/gpu-addon/gpuaddon.bin" "$TREE/stage-out/kernel.macho.gpuaddon"; do
+for cand in \
+  "$ROOT/stage-out/kernel.macho.gpuaddon" \
+  "$ROOT/UniXNU/out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/runtime/appsync-addon.bin" \
+  "$TREE/stage-out/kernel.macho.gpuaddon" \
+  "$TREE/build/gpu-addon/gpuaddon.bin"; do
   if [ -f "$cand" ]; then
     BASE_ADDON="$cand"
     break
