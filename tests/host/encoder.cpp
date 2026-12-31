@@ -41,6 +41,7 @@ struct Session {
     Mapped output[OutputBuffers]{};Frame frames[64]{};
     unsigned frameHead=1,frameTail=0;uint32_t width=4,height=2,encStride=8,encScanline=32,v4l2=1,spsSize=0;
     bool encFullRange=false,encTenBit=false,encTookLogged[2]{};
+    int32_t encDeliveryError=0;
 };
 static bool cmTimeUs(const uint8_t *,int64_t &us){us=1;return true;}
 static bool fullRangeFormat(uint32_t f){return f==qcom_iris_apple_pixel_format(false,true)||f==qcom_iris_apple_pixel_format(true,true);}

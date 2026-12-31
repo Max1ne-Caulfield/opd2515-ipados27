@@ -11,6 +11,18 @@
 
 ## Change ledger
 
+### 2027-01-01 — four failure-path groups, local source candidate
+
+- Base/rollback: `735566461e26627493c84e0e5f18bb9986b318bf`; no remote push, PR update, cloud/firmware build or tablet write. See `docs/DRIVER-FAILURE-PATHS-20270101.md`; prior video checkpoint documentation is retained as historical evidence.
+- Modified `package/Opd2515AgxAccelerator.cpp`: zero-allocation close via BO-table ownership transfer and lock-external releases; table/lock all-or-none initialization and rollback, preserving intentional TLB/fence page retention.
+- Modified `package/qcom_iris/kernel/VtHost.cpp`; added `encoder_delivery.h`: bounded receipt/failure accounting, stack-backed frame error fallback, no blind retry after unknown sends, metadata OOM propagation, pending-frame/sticky reopen protection and failed drain handling. DPB transaction snapshots moved into Session, and generation-aware ACK commit preserves newer properties.
+- Modified `package/{Opd2515GpuProbe.cpp,LegacyDisplayProbe.cpp,Opd2515DisplayProto.h}`; added `Opd2515DisplayWatch.h`: IRQ-safe owner/arm/notify serialization with a fixed non-sleeping callback contract. DPU phase-1 ctx retirement is distinct from whole ISR-tail drain. Generated fixed display caller tears down notification before event-source detach/release.
+- Modified `scripts/{build-opd2515-legacy-display-27.py,driver-inputs.py}`: v2 receipt binds five inputs, four final objects, late/compat archives and ordered members. Final stripped `NativeLegacyDisplay.late.o` is the common audit/archive/receipt object; existing budgets unchanged. Warm staging refuses before writes if the full-build receipt is stale/missing.
+- Added `tests/host/{gpu_cleanup.cpp,encoder_delivery.cpp,display_watch.cpp,display_teardown.cpp,display_vblank.cpp,display_build.py}`; modified `tests/host/{run.py,encoder.cpp,build_inputs.py}`. Three-config final acceptance is recorded externally in the delivery evidence: GPU107, delivery749, submission735, queue669, surface9, watch37, vblank15; generated teardown and prior regressions pass. Cache/ar/recipe tests use mocks; the real baseline/new receipt probe has 14 baseline failures and zero candidate failures. Source SHA manifests bind the logs; no ASan pass claimed.
+- Updated `README.md` and video checkpoint cross-link; added the new failure-path report. Canonical XNU source disproved one suspected post-remove workloop-action race; no speculative fix or claimed exact SDK validation.
+- Remaining: full SDK/target object+stack+link audits, exact target macros/API semantics, real IRQ/VPU/transport/IOSurface/VT recovery, tablet performance/power/apps and official Store installation. Local source rollback is not device recovery.
+
+
 ### 2026-12-31 — video/pipeline host-tested source checkpoint
 
 - Base/rollback: `1e1d6dc09992d374943e8080ea5e37f99361658a`; branch `perf/opd2515-video-pipeline`. Previous candidate is in the fork's main and upstream PR #3; neither remote head was changed in this round. A source revert is not device recovery.

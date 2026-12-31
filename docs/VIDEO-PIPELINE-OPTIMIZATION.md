@@ -1,5 +1,7 @@
 # Video and display-pipeline source candidate — 2026-12-31
 
+> Historical checkpoint. The four failure-path follow-ups and stronger archive receipt are addressed by the [2027-01-01 local candidate](DRIVER-FAILURE-PATHS-20270101.md); the target/device gates below remain unpassed. The validation numbers on this page describe the earlier checkpoint.
+
 ## Status and scope
 
 Base: `1e1d6dc09992d374943e8080ea5e37f99361658a`. Branch: `perf/opd2515-video-pipeline`.

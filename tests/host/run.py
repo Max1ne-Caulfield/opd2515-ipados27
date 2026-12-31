@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run board code on a host without XNU, an Apple SDK, a device or network."""
+import ast
 import os
 import platform
 from pathlib import Path
@@ -60,6 +61,33 @@ def main():
         (build / 'encoder-view.inc').write_text(cut(vt, 'struct SurfaceView {', 'constexpr uint32_t LockResultBytes'))
         (build / 'encoder.inc').write_text(cut(vt, '// The oldest frame not yet fed,', '// One SEI message'))
         (build / 'queue.inc').write_text(cut(vt, 'int refuseFrame(Session *s,', '\n}  // namespace'))
+        (build / 'encoder-delivery.inc').write_text(
+            cut(vt, '__attribute__((noinline)) bool plistLeaf(', '// Efds:') +
+            cut(vt, '// One entry of an atom dictionary', '// Eemt: one coded frame') +
+            cut(vt, '// Eemt: one coded frame', 'int setEncControl(Session *s, uint32_t cid') +
+            cut(vt, 'Session::Frame *findFrame(Session *s, int64_t frame)', 'int encoderCommand(Session *s, uint32_t command)') +
+            cut(vt, '// Encoder frame ring admission', '// efrm: the frame') +
+            cut(vt, "// ecfr's answer", '// A CAPTURE buffer left the device.') +
+            cut(vt, '// Reopening must not erase frames', "// The encoder's iris media session") +
+            cut(vt, '// A CAPTURE buffer left the device.', 'void encoderWorkerMain(') +
+            cut(vt, '// Frames still in the encoder ring when the session is torn down', 'void teardown(Session *s)'))
+        acc = (ROOT / 'package/Opd2515AgxAccelerator.cpp').read_text()
+        (build / 'gpu_cleanup_bo.inc').write_text(
+            cut(acc, 'void\nAGXDeviceUserClient::unmapAll(bool wait)', "/* the GPU's way down (agx_clients_lock held)") +
+            cut(acc, 'bool\nAGXDeviceUserClient::shut(void)', 'IOReturn\nAGXDeviceUserClient::clientClose') +
+            cut(acc, 'void\nAGXDeviceUserClient::free(void)', "/* a CPU-map token's buffer") +
+            cut(acc, 'AGXBo *\nAGXDeviceUserClient::find(uint64_t handle)', '/* a free slot, the table grown when full') +
+            cut(acc, 'IOReturn\nAGXDeviceUserClient::clientMemoryForType(', 'IOReturn\nAGXDeviceUserClient::run(uint32_t'))
+        (build / 'gpu_cleanup_watch.inc').write_text(cut(acc, 'static uint32_t\nagx_surface_watch(', '/* `gpu cpulock'))
+        # Compile the exact stop method emitted for the pinned external display.
+        stage_tree = ast.parse((ROOT / 'scripts/build-opd2515-legacy-display-27.py').read_text())
+        stop_methods = [node.args[1].value for node in ast.walk(stage_tree)
+                        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                        and node.func.id == 'replace' and len(node.args) > 1
+                        and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)
+                        and 'void stopFenceWake()' in node.args[1].value]
+        assert len(stop_methods) == 1
+        (build / 'display-stop.inc').write_text(stop_methods[0].split('    bool presentNotDue(')[0])
         if os.environ.get('UBSAN') == '1':
             FLAGS.extend(['-fsanitize=undefined,float-cast-overflow', '-fno-sanitize-recover=all'])
         failed = []

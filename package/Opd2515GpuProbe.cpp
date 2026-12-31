@@ -24,6 +24,7 @@
 #include "Opd2515Gen8Regs.h"
 #include "Opd2515PowerProto.h"
 #include "Opd2515GpuJobs.h"
+#include "Opd2515DisplayWatch.h"
 
 using namespace opd2515_gen8;
 
@@ -70,7 +71,8 @@ void     opd2515_gpu_agx_facts(uint32_t *chip, uint32_t *gmem_bytes, uint64_t *g
                                uint64_t *trap, uint64_t *va_start, uint64_t *va_size);
 void     opd2515_gpu_agx_status(uint32_t *lost, uint32_t *back, uint32_t *issued, uint32_t *retired);
 void     opd2515_gpu_agx_stat(void *line);
-void     opd2515_gpu_register_display_wake(void (*cb)(void *ctx), void *ctx);
+bool     opd2515_gpu_register_display_wake(void (*cb)(void *ctx), void *ctx);
+bool     opd2515_gpu_teardown_display_watch(void *ctx);
 void     opd2515_gpu_arm_display_watch(uint32_t r0Target, uint32_t r1Target, uint32_t globalTarget, bool useSurface);
 void     opd2515_gpu_disarm_display_watch(void);
 void     opd2515_agx_usbcon_dump(void);
@@ -2573,46 +2575,35 @@ void statPublish() {
     p->seq = s + 1u;  // even = stable
 }
 
-// Lock-free display fence-watch hook (mirrors Adreno740 M4.8 Component C):
-// wakes NativeLegacyDisplay's IOInterruptEventSource directly from GIC SPI 300 gpuIrqHandler.
-struct DisplayWatchState {
-    void (*cb)(void *);
-    void *ctx;
-    volatile uint32_t inFlight;
-    volatile uint32_t armed;
-    volatile uint32_t target;
-    volatile uint32_t fires;
+// State, pair and notification run under one IRQ-safe short lock. The callback
+// contract (Opd2515DisplayWatch.h) permits only a fixed non-sleeping wake
+// notification; teardown returns only after it has serialized with that call.
+opd2515_display_watch::State gDisplayWatch = {};
+struct DisplayWatchOs {
+    using Token = boolean_t;
+    static Token lock(opd2515_display_watch::State &s) {
+        const boolean_t irq = ml_set_interrupts_enabled(false);
+        while (__atomic_exchange_n(&s.lock, 1u, __ATOMIC_ACQUIRE))
+            __asm__ volatile("yield" ::: "memory");
+        return irq;
+    }
+    static void unlock(opd2515_display_watch::State &s, Token irq) {
+        __atomic_store_n(&s.lock, 0u, __ATOMIC_RELEASE);
+        ml_set_interrupts_enabled(irq);
+    }
 };
-DisplayWatchState gDisplayWatch = {};
 
 static void fireDisplayWatchIfClaimed() {
-    uint32_t expected = 1u;
-    if (!__atomic_compare_exchange_n(&gDisplayWatch.armed, &expected, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        return;
-    }
-    __atomic_fetch_add(&gDisplayWatch.inFlight, 1u, __ATOMIC_SEQ_CST);
-    void (*cb)(void *) = __atomic_load_n(&gDisplayWatch.cb, __ATOMIC_SEQ_CST);
-    void *ctx = __atomic_load_n(&gDisplayWatch.ctx, __ATOMIC_ACQUIRE);
-    if (cb) {
-        __atomic_fetch_add(&gDisplayWatch.fires, 1u, __ATOMIC_RELAXED);
-        cb(ctx);
-    }
-    __atomic_fetch_sub(&gDisplayWatch.inFlight, 1u, __ATOMIC_RELEASE);
+    opd2515_display_watch::fire<DisplayWatchOs>(gDisplayWatch, 0, true);
 }
 
 static void checkDisplayWatchRetired() {
-    if (__atomic_load_n(&gDisplayWatch.armed, __ATOMIC_ACQUIRE) == 0u) return;
-    const volatile uint32_t *fv = gFenceView;
     const bool up = __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE);
-    if (!up || !fv) {
-        fireDisplayWatchIfClaimed();
-        return;
-    }
-    const uint32_t retired = fv[kFenceOff / 4u];
-    const uint32_t tgt = __atomic_load_n(&gDisplayWatch.target, __ATOMIC_ACQUIRE);
-    if (static_cast<int32_t>(retired - tgt) >= 0) {
-        fireDisplayWatchIfClaimed();
-    }
+    const volatile uint32_t *fv = gFenceView;
+    if (!up || !fv) { fireDisplayWatchIfClaimed(); return; }
+    // Check the current target and claim the callback in the same critical
+    // section, so a concurrent arm cannot inherit an older target's completion.
+    opd2515_display_watch::fire<DisplayWatchOs>(gDisplayWatch, fv[kFenceOff / 4u], false);
 }
 
 void gpuIrqHandler(void *) {
@@ -5114,32 +5105,22 @@ void opd2515_gpu_quiet_over(void) {
     thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
 }
 
-void opd2515_gpu_register_display_wake(void (*cb)(void *ctx), void *ctx) {
-    if (!cb) {
-        __atomic_store_n(&gDisplayWatch.armed, 0u, __ATOMIC_SEQ_CST);
-        __atomic_store_n(&gDisplayWatch.cb, static_cast<void (*)(void *)>(nullptr), __ATOMIC_SEQ_CST);
-        while (__atomic_load_n(&gDisplayWatch.inFlight, __ATOMIC_SEQ_CST) != 0u) {}
-        __atomic_store_n(&gDisplayWatch.ctx, static_cast<void *>(nullptr), __ATOMIC_RELEASE);
-        return;
-    }
-    __atomic_store_n(&gDisplayWatch.armed, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gDisplayWatch.ctx, ctx, __ATOMIC_RELEASE);
-    __atomic_store_n(&gDisplayWatch.cb, cb, __ATOMIC_RELEASE);
+bool opd2515_gpu_register_display_wake(void (*cb)(void *ctx), void *ctx) {
+    return opd2515_display_watch::registerWake<DisplayWatchOs>(gDisplayWatch, cb, ctx);
+}
+
+bool opd2515_gpu_teardown_display_watch(void *ctx) {
+    return opd2515_display_watch::teardown<DisplayWatchOs>(gDisplayWatch, ctx);
 }
 
 void opd2515_gpu_disarm_display_watch(void) {
-    __atomic_store_n(&gDisplayWatch.armed, 0u, __ATOMIC_RELEASE);
+    opd2515_display_watch::disarm<DisplayWatchOs>(gDisplayWatch);
 }
 
 void opd2515_gpu_arm_display_watch(uint32_t r0Target, uint32_t r1Target, uint32_t globalTarget, bool useSurface) {
-    (void)r0Target;
-    (void)r1Target;
-    (void)useSurface;
-    __atomic_store_n(&gDisplayWatch.armed, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gDisplayWatch.target, globalTarget, __ATOMIC_RELEASE);
-    __atomic_store_n(&gDisplayWatch.armed, 1u, __ATOMIC_RELEASE);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    // Dekker re-check: if GPU already retired before arm completed, fire immediately (zero lost-wakeup).
+    (void)r0Target; (void)r1Target; (void)useSurface;
+    opd2515_display_watch::arm<DisplayWatchOs>(gDisplayWatch, globalTarget);
+    // Retain the immediate re-check: the GPU may have retired before arm.
     checkDisplayWatchRetired();
 }
 
