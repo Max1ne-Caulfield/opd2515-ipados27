@@ -11,11 +11,14 @@ import tempfile
 def main(root):
     names = ('BootWatchdogPolicy.c', 'HidInputProbe.cpp', 'NativeHidInput.cpp', 'Opd2515InputBridge.cpp',
              'Opd2515MotionHid.h', 'Opd2515Sensors.cpp', 'Opd2515Audio27.cpp', 'ShengAudioAbi.h',
-             'qcom_iris/kernel/VtHost.cpp')
+             'qcom_iris/kernel/VtHost.cpp', 'Opd2515AgxAccelerator.cpp', 'Opd2515AgxSurface.h',
+             'Opd2515AgxBoHold.h', 'Opd2515AgxNmFallback.h')
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)
         for name in ('board.toml', 'scripts/cloud-build-next.sh', 'scripts/driver-inputs.py',
                      'scripts/apply-incremental-xnu-fixes.py', 'scripts/incr-compile-drivers.py',
+                     'scripts/cloud-build-kernel-only.sh', 'scripts/build-opd2515-legacy-display-27.py',
+                     'scripts/driver_obj_audit.py',
                      *('package/' + name for name in names)):
             out = t / name
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -64,7 +67,11 @@ def main(root):
         call('check', kernel, key, good=False)
         kernel.write_bytes(payload)
         for name in ('board.toml', 'scripts/incr-compile-drivers.py',
+                     'scripts/cloud-build-kernel-only.sh', 'scripts/build-opd2515-legacy-display-27.py',
+                     'scripts/driver_obj_audit.py',
                      'package/NativeHidInput.cpp', 'package/Opd2515Audio27.cpp',
+                     'package/Opd2515AgxAccelerator.cpp', 'package/Opd2515AgxSurface.h',
+                     'package/Opd2515AgxBoHold.h', 'package/Opd2515AgxNmFallback.h',
                      'package/qcom_iris/kernel/VtHost.cpp'):
             p = t / name
             original = p.read_bytes()
@@ -76,6 +83,8 @@ def main(root):
             p.write_bytes(original)
         call('check', kernel, key)
     print('warm build: no stale reuse; source, payload and ABI mismatch cases passed')
+    from surface_build import main as surface_build
+    surface_build(root)
 
 
 if __name__ == '__main__':

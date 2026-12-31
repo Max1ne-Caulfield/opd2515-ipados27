@@ -1,8 +1,8 @@
 # opd2515-ipados27
 
-> **Fork optimization candidate (2026-12-31):** `perf/opd2515-drivers-apps` contains host-tested audio, input, VP9 metadata and warm-build fixes. **Not target-built or device-validated; no new flashable release.** See [scope, tests and pending device gates](docs/DRIVER-APP-OPTIMIZATION.md). Hardware claims and screenshots below are inherited upstream reports, not new measurements for this fork.
+> **Fork optimization candidates (2026-12-31):** the first audio/input/VP9 round is in this fork's main and upstream PR #3. `perf/opd2515-video-pipeline` adds host-tested decoder framing, encoder-buffer validation, surface completion and incremental-build coverage; see [video/pipeline evidence and target gates](docs/VIDEO-PIPELINE-OPTIMIZATION.md). **Neither round is target-built or device-validated; no new flashable release.** [Official App Store installation remains unverified](docs/APP-STORE-DEVICE-GATES.md). Hardware claims and screenshots below are inherited upstream reports, not new measurements for this fork.
 >
-> **本 fork 优化候选：** 已加入音频、触控/运动传感器、VP9 元数据及增量构建修复；仅主机回归通过，尚未完成目标编译和真机验收，不是可直接刷入的新版本。下方实机状态与图片沿用上游报告。
+> **本 fork 优化候选：** 首轮音频、输入与 VP9 修复已进入 fork 主分支；本分支继续修复视频整帧入队、编码缓冲校验、GPU 完成信号及增量构建接线。仅主机回归通过，尚无目标编译或真机验收，不是可刷入版本，也未证实 App Store 授权安装。下方实机状态与图片沿用上游报告。
 
 <p align="center">
   <img src="docs/evidence/springboard.jpg" alt="iPadOS 27.0.1 on OPPO Pad Mini" width="420">

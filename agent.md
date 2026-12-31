@@ -3,13 +3,23 @@
 ## Scope and entry points
 
 - Upstream: Max1ne-Caulfield/opd2515-ipados27; baseline `526ec18e09118be53be183c4ce2d06bb3bc7fd2d`.
-- Fork: qoomezhu/opd2515-ipados27; candidate branch `perf/opd2515-drivers-apps`.
-- Design/evidence and pending gates: `docs/DRIVER-APP-OPTIMIZATION.md`.
+- Fork: qoomezhu/opd2515-ipados27; current candidate branch `perf/opd2515-video-pipeline` (base `1e1d6dc`).
+- Design/evidence and pending gates: `docs/DRIVER-APP-OPTIMIZATION.md`, `docs/VIDEO-PIPELINE-OPTIMIZATION.md`, `docs/APP-STORE-DEVICE-GATES.md`.
 - Offline validation: `python3 tests/host/run.py` and `python3 tests/host/build_inputs.py`.
 - This candidate is ordinary I/O/color/build work. Do not expand into authentication, DRM or security-bypass changes as part of this task.
 - No Apple SDK/full target build or tablet test has been performed. Do not label the candidate bootable or claim measured app/performance results.
 
 ## Change ledger
+
+### 2026-12-31 — video/pipeline host-tested source checkpoint
+
+- Base/rollback: `1e1d6dc09992d374943e8080ea5e37f99361658a`; branch `perf/opd2515-video-pipeline`. Previous candidate is in the fork's main and upstream PR #3; neither remote head was changed in this round. A source revert is not device recovery.
+- Modified `package/qcom_iris/kernel/VtHost.cpp`: exact whole-NAL validation/all-or-none decoder publication; shared encoder format/plane/capacity/overflow validation; deterministic padding and no VPU submission after failed copies; one error and frame/slot reclamation. Synchronous validation and frame publication share the session lock. Traced ordinary qbuf errors to exits before HFI write-index publication.
+- Modified `package/Opd2515AgxSurface.h`: propagate writer timeout to signal result and do not signal false completion; preserve bounded CPU-lock behavior. External IOSurface error consumption remains a target gate.
+- Modified `scripts/driver-inputs.py`, `scripts/incr-compile-drivers.py`: stage/hash accelerator source/local headers and build/audit dependencies, compile/strip the existing late member, audit before archive replacement. Explicit input allowlist, not all project/toolchain inputs; no actual target object was generated.
+- Added `tests/host/{queue.cpp,encoder.cpp,surface.cpp,surface_build.py}`; modified `tests/host/{run.py,build_inputs.py}`. GCC 14.2, Clang 19 and Clang UBSan each pass decoder 669, encoder 735, surface 9 checks and all previous audio/HID/pump/VP9 regressions. Original encoder safe subset: 158 checks, 49 failures; new API/extreme-pointer cases excluded from that old run. Cache negatives and mock compile/strip/audit-before-archive, shell syntax, AST and whitespace checks pass. ASan not counted.
+- Updated `README.md`; added `docs/VIDEO-PIPELINE-OPTIMIZATION.md`, `docs/APP-STORE-DEVICE-GATES.md`. Official App Store flow remains unverified; primary Apple support sources checked 2026-12-31. Inherited login claims conflict. No account action, protected IPA/DRM/signature/authentication implementation changes or secrets collected.
+- Not done: full SDK compile/link, target stack/object gates, real archive inspection, IOSurface/VPU/device runtime, wake callback/BO OOM follow-ups, performance/app results or Store installation. No firmware/cloud workflow/flash, remote push/PR update or service mutation performed.
 
 ### 2026-12-31 — driver/app candidate
 

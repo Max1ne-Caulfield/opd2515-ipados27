@@ -57,6 +57,9 @@ def main():
             cut(bridge, 'struct LegacyDelivery {', 'static void sensorHidBridgeThread('))
         vt = (ROOT / 'package/qcom_iris/kernel/VtHost.cpp').read_text()
         (build / 'vp9.inc').write_text(cut(vt, 'bool parameterSets(Session *s,', '// --- Messages to the guest'))
+        (build / 'encoder-view.inc').write_text(cut(vt, 'struct SurfaceView {', 'constexpr uint32_t LockResultBytes'))
+        (build / 'encoder.inc').write_text(cut(vt, '// The oldest frame not yet fed,', '// One SEI message'))
+        (build / 'queue.inc').write_text(cut(vt, 'int refuseFrame(Session *s,', '\n}  // namespace'))
         if os.environ.get('UBSAN') == '1':
             FLAGS.extend(['-fsanitize=undefined,float-cast-overflow', '-fno-sanitize-recover=all'])
         failed = []

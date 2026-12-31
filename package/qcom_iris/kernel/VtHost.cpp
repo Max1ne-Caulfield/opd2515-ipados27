@@ -2397,7 +2397,64 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
     }
 }
 
-// The oldest frame not yet fed, into a free OUTPUT buffer as tightly packed NV12 or P010, whose layout x420 has (the lock held, released for the copy).
+// The oldest frame not yet fed, into a free OUTPUT buffer. The source geometry is
+// checked before any read; output padding is initialized without recopying active pixels.
+struct EncoderLayout {
+    uint32_t row, outputRow, uvRows, uvScanlines, need;
+    bool widen;
+};
+
+bool encoderLayout(const Session *s, const SurfaceView &v, uint32_t capacity, EncoderLayout &layout) {
+    const bool ten = v.format == qcom_iris_apple_pixel_format(true, false) || v.format == qcom_iris_apple_pixel_format(true, true);
+    const bool eight = v.format == qcom_iris_apple_pixel_format(false, false) || v.format == qcom_iris_apple_pixel_format(false, true);
+    const bool widen = s->encTenBit && eight;
+    if ((!ten && !eight) || (ten != s->encTenBit && !widen) || v.planes != 2 || !v.base || !v.size ||
+        v.size - 1 > UINT64_MAX - v.base || !s->width || !s->height || (s->width & 1) || (s->height & 1)) return false;
+    const uint64_t row = uint64_t(s->width) * (ten ? 2u : 1u);
+    const uint64_t outputRow = uint64_t(s->width) * (s->encTenBit ? 2u : 1u);
+    if (row > UINT32_MAX || outputRow > s->encStride || s->encScanline < s->height) return false;
+    const uint32_t uvRows = s->height / 2;
+    const uint32_t uvScanlines = (uvRows + 15u) & ~15u;
+    const uint64_t scanlines = uint64_t(s->encScanline) + uvScanlines;
+    // Bound before multiplying as well as before page rounding: even uint64_t
+    // can wrap for arbitrary 32-bit stride/scanline metadata.
+    if (scanlines > (UINT32_MAX - 4095u) / s->encStride) return false;
+    const uint64_t bytes = uint64_t(s->encStride) * scanlines;
+    const uint32_t need = uint32_t((bytes + 4095u) & ~uint64_t(4095u));
+    if (need > capacity) return false;
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto &p = v.plane[i];
+        const uint32_t rows = i ? uvRows : s->height;
+        if (p.height < rows || p.bytesPerRow < row || p.offset > v.size || row > v.size - p.offset) return false;
+        if (rows > 1 && p.bytesPerRow > (v.size - p.offset - row) / (rows - 1)) return false;
+    }
+    layout = {uint32_t(row), uint32_t(outputRow), uvRows, uvScanlines, need, widen};
+    return true;
+}
+
+bool copyEncoderSurface(const Session *s, const SurfaceView &v, const uint8_t *source, Mapped &out, EncoderLayout &layout) {
+    if (!source || !out.bytes || !encoderLayout(s, v, out.length, layout)) return false;
+    const uint64_t stride = s->encStride;
+    uint64_t offset = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t rows = i ? layout.uvRows : s->height;
+        const uint32_t scanlines = i ? layout.uvScanlines : s->encScanline;
+        for (uint32_t y = 0; y < rows; ++y) {
+            uint8_t *to = out.bytes + offset + uint64_t(y) * stride;
+            const uint8_t *from = source + v.plane[i].offset + uint64_t(y) * v.plane[i].bytesPerRow;
+            if (layout.widen) qcom_iris_widen_samples(to, from, layout.row); else memcpy(to, from, layout.row);
+            memset(to + layout.outputRow, 0, stride - layout.outputRow);
+        }
+        memset(out.bytes + offset + uint64_t(rows) * stride, 0, uint64_t(scanlines - rows) * stride);
+        offset += uint64_t(scanlines) * stride;
+    }
+    memset(out.bytes + offset, 0, layout.need - offset);
+    return true;
+}
+
+void retireFrame(Session *s, Session::Frame *f);
+
+// Called with the session lock held; return with it held, including failed copies/queues.
 bool feedFrame(Session *s) {
     unsigned index = OutputBuffers;
     for (unsigned i = 0; i < OutputBuffers; ++i) if (!s->output[i].queued) { index = i; break; }
@@ -2423,25 +2480,16 @@ bool feedFrame(Session *s) {
         if (s->spsSize) forceKey = true;
     }
     Mapped &out = s->output[index];
-    const bool ten = view.format == qcom_iris_apple_pixel_format(true, false) || view.format == qcom_iris_apple_pixel_format(true, true);
-    // 8 bits to a Main 10 stream: the guest had not taken in yet that the encoder wants others now (settleEncoder's Epba).
-    const bool widen = s->encTenBit && (view.format == qcom_iris_apple_pixel_format(false, false) || view.format == qcom_iris_apple_pixel_format(false, true));
-    const uint32_t w = s->encTenBit && !widen ? s->width * 2 : s->width, h = s->height;   // a line's bytes, the surface's
-    const uint32_t stride = s->encStride, scanline = s->encScanline;
-    const uint32_t uvScanlines = (((h + 1u) >> 1) + 15u) & ~15u;
-    const uint32_t need = (stride * scanline + stride * uvScanlines + 4095u) & ~4095u;
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);
-    IOMemoryMap *map = memory && memory->prepare() == kIOReturnSuccess ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
+    EncoderLayout layout{};
+    const bool layoutOK = encoderLayout(s, view, out.length, layout);
+    IOMemoryDescriptor *memory = layoutOK ? IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task) : nullptr;
+    const bool prepared = memory && memory->prepare() == kIOReturnSuccess;
+    IOMemoryMap *map = prepared ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
     const uint8_t *surface = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
-    if (surface && need <= out.length && (ten == s->encTenBit || widen) && view.plane[0].bytesPerRow >= w && view.plane[1].bytesPerRow >= w) {
-        const auto line = [w, widen](uint8_t *to, const uint8_t *from) {
-            if (widen) qcom_iris_widen_samples(to, from, w); else memcpy(to, from, w);
-        };
-        for (uint32_t y = 0; y < h && y < view.plane[0].height; ++y)
-            line(out.bytes + uint64_t(y) * stride, surface + view.plane[0].offset + y * view.plane[0].bytesPerRow);
-        for (uint32_t y = 0; y < h / 2 && y < view.plane[1].height; ++y)
-            line(out.bytes + uint64_t(stride) * scanline + uint64_t(y) * stride, surface + view.plane[1].offset + y * view.plane[1].bytesPerRow);
+    const bool copied = copyEncoderSurface(s, view, surface, out, layout);
+    if (copied) {
         if (s->encTenBit) {
+            const bool widen = layout.widen;
             if (widen) vt_host_widened_frames = vt_host_widened_frames + 1;
             else vt_host_ten_bit_frames = vt_host_ten_bit_frames + 1;
             if (!s->encTookLogged[widen])
@@ -2450,18 +2498,31 @@ bool feedFrame(Session *s) {
             s->encTookLogged[widen] = true;
         }
     } else {
-        failed(84, int32_t(need));
+        failed(84, -12902);
     }
     OSSafeReleaseNULL(map);
-    if (memory) { memory->complete(); memory->release(); }
-    if (forceKey) (void)setEncControl(s, CidForceKeyFrame, 1);
-    V4l2Buffer b = {};
-    b.index = index; b.type = TypeOutputMplane;
-    b.sec = frame;
-    b.plane.bytesused = need;
-    const int r = queueBuffer(s, b, out);
+    if (memory) { if (prepared) memory->complete(); memory->release(); }
+    int r = -12902;
+    if (copied) {
+        if (forceKey) (void)setEncControl(s, CidForceKeyFrame, 1);
+        V4l2Buffer b = {};
+        b.index = index; b.type = TypeOutputMplane;
+        b.sec = frame;
+        b.plane.bytesused = layout.need;
+        r = queueBuffer(s, b, out);
+        if (r) failed(85, r);
+    }
     IOLockLock(s->lock);
-    if (r) { failed(85, r); out.queued = false; }
+    if (r) {
+        // IrisMedia -> IrisSession -> IrisCore returns a queue error before HFI's
+        // write-index publication; that path cannot produce a capture completion.
+        // Return this frame exactly once instead of leaving a fed ghost in the ring.
+        out.queued = false;
+        IOLockUnlock(s->lock);
+        emitEncoded(s, *f, nullptr, 0, false, copied ? -12911 : -12902);
+        retireFrame(s, f);
+        IOLockLock(s->lock);
+    }
     return true;
 }
 
@@ -2833,7 +2894,11 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     }
     IOLockUnlock(s->surfaceLock);
     if (!surface) { failed(97, int32_t(surfaces[0])); return -12902; }
+    EncoderLayout layout{};
+    // Validate session layout and publish the frame under the same lock.
+    // The worker validates again against the actual OUTPUT capacity before copying.
     IOLockLock(s->lock);
+    if (!encoderLayout(s, view, UINT32_MAX, layout)) { IOLockUnlock(s->lock); return -12902; }
     if (s->frameHead - s->frameTail >= 64) { IOLockUnlock(s->lock); failed(98, 0); return -12911; }
     Session::Frame &f = s->frames[s->frameHead++ % 64];
     f.frame = frame;
@@ -3534,6 +3599,24 @@ int refuseFrame(Session *s, int64_t frame, int32_t error) {
     return error;
 }
 
+// Validate every length prefix before allocating or publishing any part of a frame.
+// The shared send buffer is checked again during conversion, not assumed immutable.
+bool annexBBytes(const uint8_t *sample, uint32_t size, uint32_t lengthBytes, uint32_t &bytes) {
+    if (!sample || !size || lengthBytes < 1 || lengthBytes > 4) return false;
+    uint64_t total = 0;
+    for (uint32_t at = 0; at < size;) {
+        if (size - at < lengthBytes) return false;
+        uint32_t length = 0;
+        for (uint32_t i = 0; i < lengthBytes; ++i) length = length << 8 | sample[at++];
+        if (!length || length > size - at) return false;
+        total += uint64_t(4) + length;
+        if (total > UINT32_MAX) return false;
+        at += length;
+    }
+    bytes = uint32_t(total);
+    return true;
+}
+
 int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     IOLockLock(s->lock);   // the worker's idle close reads them
     s->lastInputAt = mach_absolute_time();
@@ -3582,33 +3665,44 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
         s->resync = false;
     }
     if (!s->outputStreaming) return refuseFrame(s, frame, -12902);
-    const uint32_t capacity = sdat.size + (s->nalLength < 4 ? sdat.size : 0) + (s->parametersSent ? 0 : s->parameterSetsSize) + 64;
+    const bool raw = rawBitstreamSession(s);
+    uint32_t pictureBytes = sdat.size;
+    if ((raw && !pictureBytes) || (!raw && !annexBBytes(sdat.body, sdat.size, s->nalLength, pictureBytes))) {
+        failed(7, int32_t(sdat.size));
+        return refuseFrame(s, frame, -12902);
+    }
+    if (!pictureFits(pictureBytes, s->parameterSetsSize, s->inputBytes)) {
+        vt_host_frames_too_large = vt_host_frames_too_large + 1;
+        failed(107, int32_t(pictureBytes));
+        return refuseFrame(s, frame, -12911);
+    }
+    const uint32_t prefix = configurationBefore(s->parametersSent, s->codec, sdat.body, sdat.size, s->parameterSetsSize);
+    // prefix <= parameterSetsSize, and the sum was checked above in 64 bits.
+    const uint32_t capacity = prefix + pictureBytes;
     uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
     if (!bytes) return refuseFrame(s, frame, -12904);
     const uint8_t start[4] = {0, 0, 0, 1};
-    const bool parametersSent = s->parametersSent;
-    const uint32_t prefix = configurationBefore(s->parametersSent, s->codec, sdat.body, sdat.size, s->parameterSetsSize);
     if (prefix) memcpy(bytes, s->parameterSets, prefix);
     uint32_t at = prefix;
-    s->parametersSent = true;
     const uint8_t *p = sdat.body, *end = sdat.body + sdat.size;
     // The temporal layer of the frame's first VCL NAL unit (HEVC types 0-31; nuh_temporal_id_plus1 the low 3 bits of byte 2).
     uint8_t tid = 0;
-    if (rawBitstreamSession(s)) {
-        /* AV1 (OBU) and VP9 (uncompressed/compressed frame) are passed verbatim without Annex B start codes! */
-        if (at + sdat.size <= capacity) {
-            memcpy(bytes + at, sdat.body, sdat.size);
-            at += sdat.size;
-        } else {
-            failed(7, int32_t(sdat.size));
-        }
+    bool valid = true;
+    if (raw) {
+        /* AV1 (OBU) and VP9 frames are passed verbatim, without Annex B start codes. */
+        memcpy(bytes + at, sdat.body, sdat.size);
+        at += sdat.size;
     } else {
         bool vcl = !hevcSession(s);
-        while (uint32_t(end - p) > s->nalLength) {
+        while (p < end) {
+            if (uint32_t(end - p) < s->nalLength) { valid = false; break; }
             uint32_t length = 0;
             for (uint32_t i = 0; i < s->nalLength; ++i) length = length << 8 | p[i];
             p += s->nalLength;
-            if (length > uint32_t(end - p) || at + 4 + length > capacity) { failed(7, int32_t(length)); break; }
+            if (!length || length > uint32_t(end - p) || at > capacity || capacity - at < 4 || length > capacity - at - 4) {
+                valid = false;
+                break;
+            }
             if (!vcl && length >= 2 && ((p[0] >> 1) & 0x3f) < 32) { vcl = true; tid = (p[1] & 7) ? uint8_t((p[1] & 7) - 1) : 0; }
             memcpy(bytes + at, start, 4);
             memcpy(bytes + at + 4, p, length);
@@ -3616,13 +3710,10 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
             p += length;
         }
     }
-    if (!pictureFits(at - prefix, s->parameterSetsSize, s->inputBytes)) {
-        // Cut, it would come out damaged with nobody told. The parameter sets go with the next frame then.
-        vt_host_frames_too_large = vt_host_frames_too_large + 1;
-        failed(107, int32_t(at));
-        s->parametersSent = parametersSent;
+    if (!valid || at != capacity) {
+        failed(7, int32_t(sdat.size));
         IOFree(bytes, capacity);
-        return refuseFrame(s, frame, -12911);
+        return refuseFrame(s, frame, -12902);
     }
     IOLockLock(s->lock);
     const int64_t ptsUs = presentationUs(sbuf);
@@ -3673,6 +3764,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
             clearReplay(s);
         }
     }
+    s->parametersSent = true;   // commit only with a queued frame, not a rejected or shed one
     s->inputs[s->inputHead++ % MaxInputs] = {frame, bytes, at, capacity, ptsUs, tid};
     ++s->pendingFrames;
     ++s->statIn;

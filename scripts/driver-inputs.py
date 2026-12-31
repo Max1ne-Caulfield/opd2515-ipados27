@@ -12,9 +12,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ('BootWatchdogPolicy.c', 'HidInputProbe.cpp', 'NativeHidInput.cpp',
            'Opd2515InputBridge.cpp', 'Opd2515MotionHid.h', 'Opd2515Sensors.cpp',
-           'Opd2515Audio27.cpp', 'ShengAudioAbi.h', 'qcom_iris/kernel/VtHost.cpp')
-BUILD = ('board.toml', 'scripts/cloud-build-next.sh', 'scripts/driver-inputs.py',
-         'scripts/incr-compile-drivers.py', 'scripts/apply-incremental-xnu-fixes.py')
+           'Opd2515Audio27.cpp', 'ShengAudioAbi.h', 'qcom_iris/kernel/VtHost.cpp',
+           'Opd2515AgxAccelerator.cpp', 'Opd2515AgxSurface.h',
+           'Opd2515AgxBoHold.h', 'Opd2515AgxNmFallback.h')
+BUILD = ('board.toml', 'scripts/cloud-build-next.sh', 'scripts/cloud-build-kernel-only.sh',
+         'scripts/driver-inputs.py', 'scripts/incr-compile-drivers.py',
+         'scripts/apply-incremental-xnu-fixes.py', 'scripts/driver_obj_audit.py',
+         'scripts/build-opd2515-legacy-display-27.py')
 
 
 def fingerprint(root):

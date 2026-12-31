@@ -35,6 +35,18 @@ def load_mod(name: str, path: Path):
     return mod
 
 
+def rebuild_surface_driver(kits, out, llvm, compile_cpp):
+    """Match the existing full-build constructor handling and archive member name."""
+    obj = out / "Opd2515AgxAccelerator.o"
+    late = out / "Opd2515AgxAccelerator.late.o"
+    ctor = "__GLOBAL__sub_I_Opd2515AgxAccelerator.cpp"
+    compile_cpp(kits / "Opd2515AgxAccelerator.cpp", obj, werror=False)
+    run([llvm / "llvm-objcopy", "--remove-section=__DATA,__mod_init_func",
+         "--globalize-symbol=" + ctor, obj, late])
+    assert any(n == ctor and (k & 1) and (k & 14) for n, _, k in object_symbols(late.read_bytes()))
+    return late
+
+
 def discriminator(name: str) -> int:
     mask = (1 << 64) - 1
     rotl = lambda x, b: ((x << b) | (x >> (64 - b))) & mask
@@ -333,9 +345,11 @@ def do_drivers(tree: Path):
         for fut in futs:
             fut.result()
 
+    surface_late = rebuild_surface_driver(kits, out, llvm, compile_cpp)
+
     # Audit stack & MMIO invariants on all recompiled OPD2515-owned objects
     audited_objs = [out / f"{stem}.o" for stem in all_cpp_stems if stem != "HidInputProbe"]
-    audited_objs.append(video_obj)
+    audited_objs.extend((video_obj, surface_late))
     audit_mod = load_mod("driver_obj_audit", tree / "scripts/driver_obj_audit.py")
     _, mmio_cnt, errs = audit_mod.audit_objects(
         audited_objs,
@@ -354,6 +368,7 @@ def do_drivers(tree: Path):
         out / "hid-addresses.o",
         *(out / f"{stem}.o" for stem in all_cpp_stems),
         video_obj,
+        surface_late,
     ]
     run(["xcrun", "ar", "r", disp_ar, *replace_objs], env=env_ar)
     run(["xcrun", "ranlib", disp_ar], env=env_ar)
