@@ -1,0 +1,27 @@
+name: Host driver regressions (no firmware build)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: GCC driver fixtures
+        run: python3 tests/host/run.py
+      - name: Clang driver fixtures and UBSan
+        run: CC=clang CXX=clang++ UBSAN=1 python3 tests/host/run.py
+      - name: Warm cache mismatch rejection
+        run: python3 tests/host/build_inputs.py
+      - name: Script syntax and whitespace
+        run: |
+          bash -n scripts/cloud-build-next.sh scripts/cloud-build-kernel-only.sh
+          python3 -c 'import ast,pathlib; [ast.parse(pathlib.Path(p).read_text(),p) for p in ("scripts/driver-inputs.py","scripts/incr-compile-drivers.py","tests/host/run.py","tests/host/build_inputs.py")]'
+          git diff --check

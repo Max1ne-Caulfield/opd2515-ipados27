@@ -17,6 +17,7 @@
 #include <stddef.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <string.h>
 #include <os/log.h>
 #include "ShengAudioAbi.h"
@@ -41,7 +42,9 @@ static io_connect_t gConnect;
 static ShengAudioControl *gControl;
 static int16_t *gOut, *gIn;
 static UInt32 gIoUsers;
-static Float32 gVolume = 1.0f;   // the volume control's scalar (slider position)
+static atomic_uint gInActive = 1, gOutActive = 1;
+static _Atomic(Float32) gGain = 1.0f;
+static _Atomic(Float32) gVolume = 1.0f;   // the volume control's scalar (slider position)
 static Float64 gHostTicksPerFrame;
 static void setHostClock(void);
 
@@ -207,19 +210,29 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o
 static const Float32 kMinDb = -36.0f;
 static Float32 toDb(Float32 scalar) {const Float32 r = 1.0f - (scalar < 0 ? 0 : scalar > 1 ? 1 : scalar); return kMinDb * r * r;}
 static Float32 toScalar(Float32 db) {return db <= kMinDb ? 0.0f : db >= 0 ? 1.0f : 1.0f - sqrtf(db / kMinDb);}
-static Float32 gain(void) {return gVolume <= 0.0f ? 0.0f : powf(10.0f, toDb(gVolume) / 20.0f);}
+static UInt32 streamActive(AudioObjectID o) {
+    return atomic_load_explicit(o == kOutStream ? &gOutActive : &gInActive, memory_order_relaxed);
+}
 
 static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 size, const void *data) {
-    if (o == kVolume && size >= sizeof(Float32)) {
+    if (o == kVolume) {
+        if (!data || size < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
         Float32 v = *(const Float32 *)data;
+        if (!isfinite(v)) return kAudioHardwareIllegalOperationError;
         if (a->mSelector == kAudioLevelControlPropertyDecibelValue) v = toScalar(v);
         else if (a->mSelector != kAudioLevelControlPropertyScalarValue) return kAudioHardwareUnknownPropertyError;
-        gVolume = v < 0 ? 0 : v > 1 ? 1 : v;
+        v = v < 0 ? 0 : v > 1 ? 1 : v;
+        // Keep transcendental math and locks out of the realtime mixing callback.
+        const Float32 gain = v <= 0.0f ? 0.0f : powf(10.0f, toDb(v) / 20.0f);
+        pthread_mutex_lock(&gLock);
+        gVolume = v;
+        atomic_store_explicit(&gGain, gain, memory_order_relaxed);
         if (gControl) {
             ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
             diag->volume_milli = (UInt32)(gVolume * 1000.0f);
             diag->volume_sets += 1;
         }
+        pthread_mutex_unlock(&gLock);
         AudioObjectPropertyAddress changed[2] = {{kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
                                                  {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}};
         gHost->PropertiesChanged(gHost, kVolume, 2, changed);
@@ -227,12 +240,31 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
     }
     if ((o == kOutStream || o == kInStream) && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat)) {
         const AudioStreamBasicDescription *f = data;
-        return size >= sizeof *f && f->mSampleRate == kRate && f->mChannelsPerFrame == (o == kOutStream ? 2u : 1u) ? 0 : kAudioDeviceUnsupportedFormatError;
+        if (!data || size < sizeof *f) return kAudioHardwareBadPropertySizeError;
+        const AudioStreamBasicDescription want = format(o == kOutStream ? 2u : 1u);
+        // Never acknowledge integer or planar stereo as interleaved Float32.
+        // Mono has the same memory layout with or without the planar flag.
+        const UInt32 ignored = o == kInStream ? kAudioFormatFlagIsNonInterleaved : 0;
+        if (f->mSampleRate != want.mSampleRate || f->mFormatID != want.mFormatID ||
+            (f->mFormatFlags & ~ignored) != want.mFormatFlags || f->mChannelsPerFrame != want.mChannelsPerFrame ||
+            f->mBytesPerFrame != want.mBytesPerFrame || f->mBitsPerChannel != want.mBitsPerChannel ||
+            f->mBytesPerPacket != want.mBytesPerPacket || f->mFramesPerPacket != want.mFramesPerPacket)
+            return kAudioDeviceUnsupportedFormatError;
+        return 0;
     }
     if (o == kDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate)
-        return size >= sizeof(Float64) && *(const Float64 *)data == kRate ? 0 : kAudioDeviceUnsupportedFormatError;
-    // The audio server turns streams it does not use off and on (i530); both streams stay running, so this only acknowledges it.
-    if ((o == kOutStream || o == kInStream) && a->mSelector == kAudioStreamPropertyIsActive) return size >= sizeof(UInt32) ? 0 : kAudioHardwareBadPropertySizeError;
+        return data && size >= sizeof(Float64) && *(const Float64 *)data == kRate ? 0 : kAudioDeviceUnsupportedFormatError;
+    // Logical stream selection is independent of the device's shared hardware clock.
+    if ((o == kOutStream || o == kInStream) && a->mSelector == kAudioStreamPropertyIsActive) {
+        if (!data || size < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+        const UInt32 active = *(const UInt32 *)data != 0;
+        atomic_uint *state = o == kOutStream ? &gOutActive : &gInActive;
+        if (atomic_exchange_explicit(state, active, memory_order_relaxed) != active) {
+            AudioObjectPropertyAddress changed = *a;
+            gHost->PropertiesChanged(gHost, o, 1, &changed);
+        }
+        return 0;
+    }
     return kAudioHardwareUnknownPropertyError;
 }
 
@@ -251,7 +283,7 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t 
 
 static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a,
                                     UInt32 qs, const void *q, UInt32 *size) {
-    UInt8 scratch[1024];
+    _Alignas(Float64) UInt8 scratch[1024] = {0};
     UInt32 written = 0;
     OSStatus r = GetPropertyData(d, o, pid, a, qs, q, sizeof scratch, &written, scratch);
     if (r == 0) *size = written;
@@ -378,7 +410,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kDevice);
         case kAudioObjectPropertyName: if (o == kOutStream) REPLY_STR("Speaker"); REPLY_STR("Microphone");
         case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
-        case kAudioStreamPropertyIsActive: REPLY(UInt32, 1);
+        case kAudioStreamPropertyIsActive: REPLY(UInt32, streamActive(o));
         case kAudioStreamPropertyDirection: REPLY(UInt32, o == kInStream);
         case kAudioStreamPropertyTerminalType: REPLY(UInt32, o == kOutStream ? kAudioStreamTerminalTypeSpeaker : kAudioStreamTerminalTypeMicrophone);
         case kAudioStreamPropertyStartingChannel: REPLY(UInt32, 1);
@@ -639,19 +671,51 @@ static void noteThread(ShengAudioDiag *diag) {
     } else diag->io_tc = -1;
     mach_port_deallocate(mach_task_self(), self);
 }
-static inline int16_t toS16(Float32 v) {v *= 32767.0f; return (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v);}
+static inline int16_t toS16(Float32 v) {
+    v *= 32767.0f;
+    return (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v);
+}
+// Clip a callback to the live time window before reducing to ring indices.
+// CoreAudio may ask for negative pre-roll. Never turn it into a huge cursor.
+static UInt32 liveFrames(Float64 time, UInt32 count, uint64_t low, uint64_t high,
+                         UInt32 *skip, uint64_t *first) {
+    *skip = 0;
+    *first = 0;
+    if (!isfinite(time) || time <= -(Float64)count || time >= 0x1p63 || high <= low) return 0;
+    const int64_t start = (int64_t)time;
+    const uint64_t t = start < 0 ? 0 : (uint64_t)start;
+    if (t >= high) return 0;
+    const uint64_t leading = start < 0 ? (uint64_t)-start : 0;
+    const uint64_t expired = t < low ? low - t : 0;
+    if (leading >= count || expired >= count - leading) return 0;
+    *skip = (UInt32)(leading + expired);
+    *first = t + expired;
+    return high - *first < count - *skip ? (UInt32)(high - *first) : count - *skip;
+}
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, AudioObjectID stream, UInt32 client, UInt32 op, UInt32 frames,
                               const AudioServerPlugInIOCycleInfo *info, void *main, void *secondary) {
     (void)d; (void)o; (void)client; (void)secondary;
-    if (!gControl) return 0;
+    if (!frames) return 0;
+    const bool reading = op == kAudioServerPlugInIOOperationReadInput && stream == kInStream;
+    if (!gControl || !streamActive(stream)) {
+        if (reading) memset(main, 0, frames * sizeof(Float32));
+        return 0;
+    }
     // The play position now, on the timeline GetZeroTimeStamp gives the audio server.
     const uint64_t host = mach_absolute_time(), anchor = gControl->out_anchor_host;
     const int64_t nowFrames = host > anchor ? (int64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
     ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
     if (op == kAudioServerPlugInIOOperationWriteMix && stream == kOutStream) {
-        const int32_t ahead = (int32_t)((int64_t)info->mOutputTime.mSampleTime - nowFrames);
+        const uint64_t consumed = __atomic_load_n(&gControl->out_frames, __ATOMIC_ACQUIRE);
+        UInt32 skip;
+        uint64_t t;
+        const UInt32 ready = liveFrames(info->mOutputTime.mSampleTime, frames, consumed,
+                                        consumed + SHENG_AUDIO_RING_FRAMES, &skip, &t);
+        if (!ready) return 0;
+        const int32_t ahead = (int32_t)((int64_t)t - nowFrames);
         // Where the audio server places now, against the timeline.
-        const int32_t skew = (int32_t)((int64_t)info->mCurrentTime.mSampleTime - nowFrames);
+        const Float64 current = info->mCurrentTime.mSampleTime;
+        const int32_t skew = current >= 0 && current < 0x1p63 ? (int32_t)((int64_t)current - nowFrames) : 0;
         if (!diag->writes || skew < diag->skew_min) diag->skew_min = skew;
         if (!diag->writes || skew > diag->skew_max) diag->skew_max = skew;
         if (!diag->writes || ahead < diag->ahead_min) diag->ahead_min = ahead;
@@ -659,13 +723,9 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         diag->io_frames = frames;
         if (diag->writes % 256 == 0) noteThread(diag);
         diag->writes += 1;
-        const Float32 *src = main;
-        uint64_t t = (uint64_t)info->mOutputTime.mSampleTime;
-        const Float32 g = gain();
+        const Float32 *src = (const Float32 *)main + 2ull * skip;
+        const Float32 g = atomic_load_explicit(&gGain, memory_order_relaxed);
         Float32 peak = 0;
-        for (UInt32 i = 0; i < 2 * frames; ++i) {const Float32 v = fabsf(src[i]); if (v > peak) peak = v;}
-        const UInt32 p = (UInt32)(fminf(peak, 1.0f) * 32767.0f);
-        if (p > diag->mix_peak) diag->mix_peak = p;
         // The audio server runs more than one IO context on the device (i539: 65291 writes of 1024 frames in a 600 s run, 2.3 times the
         // frames that played), each with its own mix. Each is added to what the ring holds, so a context writing silence does not replace
         // another one's sound; the service clears every period it takes.
@@ -675,30 +735,46 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
             if (ms < 160 && t > diag->last_end) {diag->gaps += 1; diag->gap_frames += (uint32_t)(t - diag->last_end);}
         }
         diag->last_host = host;
-        diag->last_end = t + frames;
+        diag->last_end = t + ready;
         diag->frames_total += frames;
-        const uint64_t written = gControl->out_written;
+        uint64_t written = __atomic_load_n(&gControl->out_written, __ATOMIC_ACQUIRE);
         if (t < written) {
             diag->overlaps += 1;
             if (written - t > diag->overlap_max) diag->overlap_max = (uint32_t)(written - t);
         }
-        for (UInt32 i = 0; i < frames; ++i, ++t) {
+        // One pass: collect the pre-gain peak while mixing. A silent context
+        // must not rewrite samples already supplied by another app.
+        for (UInt32 i = 0; i < ready; ++i, ++t) {
             int16_t *dst = gOut + 2 * (t % SHENG_AUDIO_RING_FRAMES);
-            dst[0] = toS16(dst[0] / 32767.0f + src[2 * i] * g);
-            dst[1] = toS16(dst[1] / 32767.0f + src[2 * i + 1] * g);
+            for (UInt32 c = 0; c < 2; ++c) {
+                const Float32 v = *src++;
+                if (!isfinite(v) || !v) continue;
+                if (fabsf(v) > peak) peak = fabsf(v);
+                if (g) dst[c] = toS16(dst[c] / 32767.0f + v * g);
+            }
         }
-        if (t > gControl->out_written) gControl->out_written = t;
+        const UInt32 p = (UInt32)(fminf(peak, 1.0f) * 32767.0f);
+        if (p > diag->mix_peak) diag->mix_peak = p;
+        // A later-finishing context must not move the published horizon backwards.
+        while (t > written && !__atomic_compare_exchange_n(&gControl->out_written, &written, t, false,
+                                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
         gControl->out_written_host = host;
-    } else if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream) {
-        // Frames the service has not captured yet read as silence, not as what the ring held one turn earlier; such reads are counted.
-        const int32_t behind = (int32_t)(nowFrames - (int64_t)info->mInputTime.mSampleTime);
+    } else if (reading) {
+        Float32 *dst = main;
+        const uint64_t written = __atomic_load_n(&gControl->in_written, __ATOMIC_ACQUIRE);
+        const uint64_t oldest = written > SHENG_AUDIO_RING_FRAMES ? written - SHENG_AUDIO_RING_FRAMES : 0;
+        UInt32 skip;
+        uint64_t t;
+        const UInt32 ready = liveFrames(info->mInputTime.mSampleTime, frames, oldest, written, &skip, &t);
+        if (ready < frames) {
+            diag->in_misses += 1;
+            memset(dst, 0, frames * sizeof(*dst));
+        }
+        if (!ready) return 0;
+        const int32_t behind = (int32_t)(nowFrames - (int64_t)t);
         if (!diag->behind_max || behind < diag->behind_min) diag->behind_min = behind;
         if (behind > diag->behind_max) diag->behind_max = behind;
-        Float32 *dst = main;
-        uint64_t t = (uint64_t)info->mInputTime.mSampleTime;
-        const uint64_t written = gControl->in_written;
-        if (t + frames > written) diag->in_misses += 1;
-        for (UInt32 i = 0; i < frames; ++i, ++t) dst[i] = t < written ? gIn[t % SHENG_AUDIO_RING_FRAMES] / 32768.0f : 0.0f;
+        for (UInt32 i = 0; i < ready; ++i, ++t) dst[skip+i] = gIn[t % SHENG_AUDIO_RING_FRAMES] / 32768.0f;
     }
     return 0;
 }

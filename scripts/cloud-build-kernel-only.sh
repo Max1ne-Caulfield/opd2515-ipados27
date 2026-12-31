@@ -5,7 +5,7 @@
 #
 # Compiles ONLY:
 #   - package/{BootWatchdogPolicy.c, HidInputProbe.cpp, NativeHidInput.cpp,
-#              Opd2515InputBridge.cpp, Opd2515Sensors.cpp}
+#              Opd2515InputBridge.cpp, Opd2515Sensors.cpp, Opd2515Audio27.cpp, qcom_iris/kernel/VtHost.cpp}
 #   - 7 XNU BSD/VFS .c files (root-union volume identity & daemon memory limit floor)
 # Does NOT compile or package any userland dylib, gpuaddon, or auth/FairPlay component.
 set -euo pipefail
@@ -36,16 +36,13 @@ chmod -R u+w "$TREE/kits/opd2515" "$TREE/build/native-legacy-display" "$TREE/bui
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/kernel" /tmp/lockwake-build
 
-echo "[1/5] Installing 6 merged package/* kernel driver sources into $TREE/kits/opd2515 ..."
-for f in BootWatchdogPolicy.c HidInputProbe.cpp NativeHidInput.cpp Opd2515InputBridge.cpp Opd2515MotionHid.h Opd2515Sensors.cpp; do
-  python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[2]).write_bytes(pathlib.Path(sys.argv[1]).read_bytes())' \
-    "$REPO_DIR/package/$f" "$TREE/kits/opd2515/$f"
-done
+echo "[1/5] Installing board kernel sources into $TREE/kits/opd2515 ..."
+python3 "$REPO_DIR/scripts/driver-inputs.py" stage "$TREE/kits/opd2515"
 
 echo "[2/5] Applying 7-file C-only XNU VFS/memorystatus fixes (0 headers touched) ..."
 python3 "$REPO_DIR/scripts/apply-incremental-xnu-fixes.py" "$TREE/.cache/xnu-work"
 
-echo "[3/5] Incrementally compiling BootWatchdogPolicy.o + 4 IOKit HID/sensor C++ objects ..."
+echo "[3/5] Incrementally compiling BootWatchdogPolicy.o + HID/sensor, audio and video objects ..."
 python3 "$REPO_DIR/scripts/incr-compile-drivers.py" drivers --tree "$TREE"
 
 echo "[4/5] Running recursive XNU dry-run check & incremental kernel link ..."

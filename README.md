@@ -1,5 +1,9 @@
 # opd2515-ipados27
 
+> **Fork optimization candidate (2026-12-31):** `perf/opd2515-drivers-apps` contains host-tested audio, input, VP9 metadata and warm-build fixes. **Not target-built or device-validated; no new flashable release.** See [scope, tests and pending device gates](docs/DRIVER-APP-OPTIMIZATION.md). Hardware claims and screenshots below are inherited upstream reports, not new measurements for this fork.
+>
+> **本 fork 优化候选：** 已加入音频、触控/运动传感器、VP9 元数据及增量构建修复；仅主机回归通过，尚未完成目标编译和真机验收，不是可直接刷入的新版本。下方实机状态与图片沿用上游报告。
+
 <p align="center">
   <img src="docs/evidence/springboard.jpg" alt="iPadOS 27.0.1 on OPPO Pad Mini" width="420">
 </p>

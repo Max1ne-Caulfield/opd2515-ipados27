@@ -63,6 +63,7 @@ IOLock                   *gLock     = nullptr;
 SinkFn volatile  gSpeakerSink = nullptr;
 SinkFn volatile  gDpSink      = nullptr;
 volatile uint32_t gDpPresent  = 0u;
+uint8_t gOutRunningEvent; // stable address for the IOLock wait queue
 volatile uint32_t gOutRunning = 0u;
 volatile uint32_t gStopPending = 0u;
 volatile uint64_t gStopDrainUntilFrame = 0ULL;
@@ -99,12 +100,39 @@ void updateStateLocked() {
     __atomic_store_n(&gCtrl->state, st, __ATOMIC_RELEASE);
 }
 
+// Single consumer. Both cursor and length are in frames.
+void drainPeriod(uint64_t consumed, uint32_t available) {
+    constexpr uint32_t stride = SHENG_AUDIO_OUT_CHANNELS;
+    constexpr uint32_t bytes = stride * sizeof(int16_t);
+    const uint32_t at = static_cast<uint32_t>(consumed % kRingFrames);
+    const uint32_t first = available < kRingFrames - at ? available : kRingFrames - at;
+    const uint32_t rest = available - first;
+    if (first) {
+        memcpy(gPeriodBuf, gOutRing + stride * at, first * bytes);
+        memset(gOutRing + stride * at, 0, first * bytes);
+    }
+    if (rest) {
+        memcpy(gPeriodBuf + stride * first, gOutRing, rest * bytes);
+        memset(gOutRing, 0, rest * bytes);
+    }
+    if (available < kPeriodFrames)
+        memset(gPeriodBuf + stride * available, 0, (kPeriodFrames - available) * bytes);
+}
+
 void audioPumpThread(void *, wait_result_t) {
     uint64_t nextWake = mach_absolute_time();
     uint64_t periodTicks = 0;
     nanoseconds_to_absolutetime(10000000ULL, &periodTicks); // 10 ms = 480 frames @ 48 kHz
 
     for (;;) {
+        if (!__atomic_load_n(&gOutRunning, __ATOMIC_ACQUIRE)) {
+            // The thread starts only after the lock and all rings are published.
+            IOLockLock(gLock);
+            while (!__atomic_load_n(&gOutRunning, __ATOMIC_ACQUIRE))
+                IOLockSleep(gLock, &gOutRunningEvent, THREAD_UNINT);
+            IOLockUnlock(gLock);
+            nextWake = mach_absolute_time();
+        }
         const uint64_t now = mach_absolute_time();
         if (nextWake > now) {
             uint64_t waitNs = 0;
@@ -116,12 +144,6 @@ void audioPumpThread(void *, wait_result_t) {
         }
         nextWake += periodTicks;
 
-        if (!__atomic_load_n(&gOutRunning, __ATOMIC_ACQUIRE) || !gCtrl || !gOutRing) {
-            IOSleep(10);
-            nextWake = mach_absolute_time();
-            continue;
-        }
-
         const uint64_t playFrame = framesNow();
         uint64_t consumed = __atomic_load_n(&gCtrl->out_frames, __ATOMIC_ACQUIRE);
         if (playFrame > consumed + kRingFrames / 2u || consumed > playFrame + kRingFrames / 2u) {
@@ -130,37 +152,16 @@ void audioPumpThread(void *, wait_result_t) {
             __atomic_store_n(&gCtrl->out_frames, consumed, __ATOMIC_RELEASE);
         }
 
-        while (consumed + kPeriodFrames <= playFrame + kPeriodFrames) {
+        while (consumed <= playFrame) {
             const uint64_t written = __atomic_load_n(&gCtrl->out_written, __ATOMIC_ACQUIRE);
-            if (written >= consumed + kPeriodFrames) {
-                for (uint32_t i = 0u; i < kPeriodFrames; ++i) {
-                    const uint32_t idx = static_cast<uint32_t>((consumed + i) & (kRingFrames - 1u));
-                    gPeriodBuf[2u * i]      = gOutRing[2u * idx];
-                    gPeriodBuf[2u * i + 1u] = gOutRing[2u * idx + 1u];
-                    gOutRing[2u * idx]      = 0;
-                    gOutRing[2u * idx + 1u] = 0;
-                }
-            } else if (__atomic_load_n(&gStopPending, __ATOMIC_ACQUIRE) != 0u && written > consumed) {
-                // Drain partial final period cleanly so short chimes (lock.caf, Tock.caf) keep their tail.
-                const uint32_t avail = static_cast<uint32_t>(written - consumed);
-                const uint32_t copyN = avail < kPeriodFrames ? avail : kPeriodFrames;
-                for (uint32_t i = 0u; i < copyN; ++i) {
-                    const uint32_t idx = static_cast<uint32_t>((consumed + i) & (kRingFrames - 1u));
-                    gPeriodBuf[2u * i]      = gOutRing[2u * idx];
-                    gPeriodBuf[2u * i + 1u] = gOutRing[2u * idx + 1u];
-                    gOutRing[2u * idx]      = 0;
-                    gOutRing[2u * idx + 1u] = 0;
-                }
-                if (copyN < kPeriodFrames) {
-                    memset(&gPeriodBuf[2u * copyN], 0,
-                           (kPeriodFrames - copyN) * SHENG_AUDIO_OUT_CHANNELS * sizeof(gPeriodBuf[0]));
-                }
-            } else {
-                memset(gPeriodBuf, 0, sizeof(gPeriodBuf));
-                if (__atomic_load_n(&gStopPending, __ATOMIC_ACQUIRE) == 0u) {
-                    gCtrl->out_late = gCtrl->out_late + 1u;
-                    __atomic_fetch_add(&gBadFrames, 1u, __ATOMIC_RELAXED);
-                }
+            // Use every frame published by the deadline, not just the last
+            // short period at StopOutput. Only the missing suffix is silence.
+            const uint64_t ready = written > consumed ? written - consumed : 0;
+            const uint32_t count = ready >= kPeriodFrames ? kPeriodFrames : static_cast<uint32_t>(ready);
+            drainPeriod(consumed, count);
+            if (count < kPeriodFrames && !__atomic_load_n(&gStopPending, __ATOMIC_ACQUIRE)) {
+                gCtrl->out_late = gCtrl->out_late + 1u;
+                __atomic_fetch_add(&gBadFrames, 1u, __ATOMIC_RELAXED);
             }
             consumed += kPeriodFrames;
             __atomic_store_n(&gCtrl->out_frames, consumed, __ATOMIC_RELEASE);
@@ -229,6 +230,7 @@ int sheng_audio_request(uint32_t selector) {
             __asm__ volatile("dmb ish" ::: "memory");
             gCtrl->out_seq = seq + 2u;
             __atomic_store_n(&gOutRunning, 1u, __ATOMIC_RELEASE);
+            IOLockWakeup(gLock, &gOutRunningEvent, true);
         }
         break;
     }
@@ -307,13 +309,18 @@ void opd2515_audio_push_mic(const int16_t *samples, uint32_t count) {
     if (!samples || !count || !gCtrl || !gInRing || !__atomic_load_n(&gInRunning, __ATOMIC_ACQUIRE)) return;
     uint64_t pos = __atomic_load_n(&gCtrl->in_written, __ATOMIC_ACQUIRE);
     const uint64_t nowFrame = framesNow();
-    if (pos + kRingFrames / 2u < nowFrame || pos > nowFrame + kRingFrames / 2u) {
+    if ((pos > nowFrame ? pos - nowFrame : nowFrame - pos) > kRingFrames / 2u) {
+        // A discontinuity leaves holes: do not publish old voice data as new PCM.
+        memset(gInRing, 0, kInRingBytes);
         pos = nowFrame;
     }
-    for (uint32_t i = 0u; i < count; ++i) {
-        gInRing[(pos + i) & (kRingFrames - 1u)] = samples[i];
-    }
-    __asm__ volatile("dmb ish" ::: "memory");
+    // Only the last ring worth of samples can be observed after publication.
+    const uint32_t keep = count < kRingFrames ? count : kRingFrames;
+    const uint32_t skip = count - keep;
+    const uint32_t at = static_cast<uint32_t>((pos + skip) % kRingFrames);
+    const uint32_t first = keep < kRingFrames - at ? keep : kRingFrames - at;
+    memcpy(gInRing + at, samples + skip, first * sizeof(int16_t));
+    if (first < keep) memcpy(gInRing, samples + skip + first, (keep - first) * sizeof(int16_t));
     __atomic_store_n(&gCtrl->in_written, pos + count, __ATOMIC_RELEASE);
     gCtrl->in_frames = gCtrl->in_frames + count;
     __atomic_fetch_add(&gMicFrames, count, __ATOMIC_RELAXED);

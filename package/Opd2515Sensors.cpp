@@ -187,7 +187,7 @@ struct SnsSlot {
     uint64_t lastSampleMs;
 };
 
-// One SSC writer. Keep the data used by split HID separate from the
+// One SSC writer. Keep the data used by both HID modes separate from the
 // unsynchronised legacy telemetry. A short event invalidates the whole vector.
 static inline void publishMotionSnapshot(SnsSlot &sl) {
     (void)__atomic_add_fetch(&sl.motionEpoch, 1u, __ATOMIC_RELAXED);
@@ -573,7 +573,7 @@ static void handleSnsQmiData(const uint8_t *data, uint32_t len) {
         sl.lastAcc = ev.meas.accuracy;
         sl.lastValCount = ev.meas.count < 4u ? ev.meas.count : 4u;
         for (uint32_t v = 0u; v < sl.lastValCount; ++v) sl.lastVals[v] = ev.meas.milli[v];
-        if (gSns->gyroWanted && (match == kKindAccel || match == kKindGyro)) publishMotionSnapshot(sl);
+        if (match == kKindAccel || (match == kKindGyro && gSns->gyroWanted)) publishMotionSnapshot(sl);
 
         if (sl.samples <= 3u) {
             sm8845_usbcon_printf("[sns] %s #%u: [%d, %d, %d] acc=%u\r\n",

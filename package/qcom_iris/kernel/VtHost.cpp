@@ -790,9 +790,11 @@ bool parameterSets(Session *s, const ImageDescription &d) {
     s->colorXfer = 0;
     s->colorQuant = 0;
     s->colorChanged = false;
+    bool explicitRange = false;
     Atom ext;
     if (find(d.extensions, d.extensionsSize, cc("colr"), ext) && ext.size >= 10) {
         const bool isNclx = ext.size >= 11 && memcmp(ext.body, "nclx", 4) == 0;
+        explicitRange = isNclx;
         const bool isNclc = memcmp(ext.body, "nclc", 4) == 0;
         if (isNclx || isNclc) {
             const bool fullRange = isNclx && ((ext.body[10] & 0x80u) != 0u);
@@ -890,6 +892,16 @@ bool parameterSets(Session *s, const ImageDescription &d) {
         const uint8_t profile = ext.body[4];
         const uint8_t bitDepth = ext.body[6] >> 4;
         s->tenBit = (profile == 2 || bitDepth == 10);
+        // WebM VP Codec ISO BMFF v1: after the FullBox header, profile,
+        // level and packed depth/chroma/range come three CICP bytes. Preserve
+        // explicit colr metadata. nclc has no range bit; nclx does.
+        if (d.codec == cc("vp09") && ext.size >= 12 && ext.body[0] == 1 && be16(ext.body + 10) == 0) {
+            const auto ci = qcom_iris_cicp_to_v4l2(ext.body[7], ext.body[8], ext.body[9], (ext.body[6] & 1u) != 0);
+            if (!s->colorSpace) s->colorSpace = ci.colorspace;
+            if (!s->colorYcbcr) s->colorYcbcr = ci.ycbcr;
+            if (!s->colorXfer) s->colorXfer = ci.xfer;
+            if (!explicitRange) s->colorQuant = ci.quantization;
+        }
         s->nalLength = 0;
         return true;
     }

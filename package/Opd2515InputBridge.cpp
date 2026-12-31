@@ -79,9 +79,6 @@ int  opd2515_buttons_sleep_pending(void);
 void opd2515_buttons_wake_by_power(void);
 int  opd2515_buttons_screen_wait(uint32_t seen, uint32_t timeoutMs, uint32_t *now);
 void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVol);
-int  opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3], int8_t *outOrient,
-                                   uint8_t *outAlsOn, int32_t *outAlsLux,
-                                   uint8_t *outHallOn, uint8_t *outHallClosed);
 uint32_t opd2515_sensors_get_motion(int32_t outAccelMmS2[3], int32_t outGyroMradS[3],
                                     uint32_t outSamples[2], int32_t *outOrient);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
@@ -99,7 +96,8 @@ void *volatile gNativeButtonsCtx = nullptr;
 volatile uint32_t gButtonsInFlight = 0u;
 volatile uint32_t gSynthPowerPulseReq = 0u;
 
-void (*volatile gNativeAccelSink)(void *, int16_t, int16_t, int16_t, int32_t) = nullptr;
+volatile uint32_t gAccelGeneration = 0u;
+int (*volatile gNativeAccelSink)(void *, int16_t, int16_t, int16_t, int32_t) = nullptr;
 void *volatile gNativeAccelCtx = nullptr;
 volatile uint32_t gAccelInFlight = 0u;
 // motion-test-29: the sinks of the three motion devices, by opd2515_motion::Kind. None registered: the single v2 device.
@@ -736,7 +734,7 @@ void native_buttons_set_sink(int (*sink)(void *, uint32_t), void *ctx) {
     __atomic_store_n(&gNativeButtonsSink, sink, __ATOMIC_RELEASE);
 }
 
-void native_accel_set_sink(void (*sink)(void *, int16_t, int16_t, int16_t, int32_t), void *ctx) {
+void native_accel_set_sink(int (*sink)(void *, int16_t, int16_t, int16_t, int32_t), void *ctx) {
     if (!sink) {
         __atomic_store_n(&gNativeAccelSink, nullptr, __ATOMIC_RELEASE);
         for (uint32_t ms = 0u; ms < 200u && __atomic_load_n(&gAccelInFlight, __ATOMIC_ACQUIRE) != 0u; ++ms) {
@@ -747,6 +745,7 @@ void native_accel_set_sink(void (*sink)(void *, int16_t, int16_t, int16_t, int32
     }
     gNativeAccelCtx = ctx;
     __atomic_store_n(&gNativeAccelSink, sink, __ATOMIC_RELEASE);
+    (void)__atomic_add_fetch(&gAccelGeneration, 1u, __ATOMIC_RELEASE);
 }
 
 // All callers are in thread context. Do not wait for a workloop while
@@ -890,12 +889,6 @@ void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVol) {
     __atomic_store_n(&gSwapVol, (dyn && (r == 2u || r == 3u)) ? 1u : 0u, __ATOMIC_RELEASE);
 }
 
-static int16_t clampI16(int32_t v) {
-    if (v > 32767) return 32767;
-    if (v < -32768) return -32768;
-    return static_cast<int16_t>(v);
-}
-
 static void motionSend(uint8_t kind, int16_t x, int16_t y, int16_t z, int32_t orient) {
     IOLock *lock = __atomic_load_n(&gNativeMotionLock, __ATOMIC_ACQUIRE);
     if (!lock) return;
@@ -936,38 +929,55 @@ static void motionBridgeStep(int32_t &lastOrient, uint32_t (&lastSamples)[2]) {
     }
 }
 
+// The default (combined) sensor and the split devices see the same coherent
+// SSC vectors and the same signed milli-g. Do not turn a stalled sensor into
+// a stream of fabricated samples. A changed orientation is an event by itself.
+struct LegacyDelivery {
+    uint32_t generation = 0, sample = 0;
+    int32_t orient = -1;
+};
+
+static void legacyBridgeStep(int32_t &lastOrient, LegacyDelivery &sent) {
+    int32_t accel[3] = {}, gyro[3] = {}, orient = -1;
+    uint32_t samples[2] = {};
+    const uint32_t have = opd2515_sensors_get_motion(accel, gyro, samples, &orient);
+    if ((have & 4u) && orient != lastOrient) {
+        lastOrient = orient;
+        opd2515_buttons_set_display_rotation(static_cast<uint32_t>(orient), -1);
+        sm8845_usbcon_printf("[hid-sns] bridge orient -> %d\r\n", static_cast<int>(orient));
+    }
+    if (!(have & 1u) || !__atomic_load_n(&gNativeAccelSink, __ATOMIC_ACQUIRE)) return;
+    const uint32_t generation = __atomic_load_n(&gAccelGeneration, __ATOMIC_ACQUIRE);
+    if (sent.generation == generation && sent.sample == samples[0] && sent.orient == orient) return;
+    __atomic_fetch_add(&gAccelInFlight, 1u, __ATOMIC_ACQ_REL);
+    if (auto sink = __atomic_load_n(&gNativeAccelSink, __ATOMIC_ACQUIRE)) {
+        const int rc = sink(gNativeAccelCtx, opd2515_motion::accelMilliG(accel[0]),
+                            opd2515_motion::accelMilliG(accel[1]), opd2515_motion::accelMilliG(accel[2]), orient);
+        if (rc == 0) {
+            sent.generation = generation;
+            sent.sample = samples[0];
+            sent.orient = orient;
+        }
+    }
+    __atomic_fetch_sub(&gAccelInFlight, 1u, __ATOMIC_ACQ_REL);
+}
+
 static void sensorHidBridgeThread(void *, wait_result_t) {
     int32_t lastOrient = -1;
     uint32_t lastSamples[2] = {0u, 0u};
+    LegacyDelivery sent;
     for (;;) {
         if (opd2515_buttons_is_screen_off()) {
+            sent.sample = 0u;
             IOSleep(500);
             continue;
         }
         if (__atomic_load_n(&gNativeMotionSink[opd2515_motion::kOrient], __ATOMIC_ACQUIRE)) {
+            sent.sample = 0u;
             motionBridgeStep(lastOrient, lastSamples);
-            IOSleep(100);
-            continue;
-        }
-        int32_t accelMmS2[3] = {0, 0, 0};
-        int8_t orient = -1;
-        if (opd2515_sensors_get_telemetry(accelMmS2, &orient, nullptr, nullptr, nullptr, nullptr) != 0) {
-            if (orient >= 0 && orient <= 3 && static_cast<int32_t>(orient) != lastOrient) {
-                lastOrient = static_cast<int32_t>(orient);
-                opd2515_buttons_set_display_rotation(static_cast<uint32_t>(orient), -1);
-                sm8845_usbcon_printf("[hid-sns] bridge orient -> %d\r\n", static_cast<int>(orient));
-            }
-            __atomic_fetch_add(&gAccelInFlight, 1u, __ATOMIC_ACQ_REL);
-            if (auto sink = __atomic_load_n(&gNativeAccelSink, __ATOMIC_ACQUIRE)) {
-                void *ctx = gNativeAccelCtx;
-                // Convert mm/s^2 (9806 = 1.0g) -> milli-g (1000 = 1.0g).
-                // Map OPD2515 portrait sensor frame (+Y up, +X right) to Apple iPadOS accel convention (-Y down, +X right).
-                const int16_t gx = clampI16(static_cast<int32_t>((static_cast<int64_t>(accelMmS2[0]) * 1000LL) / 9806LL));
-                const int16_t gy = clampI16(static_cast<int32_t>((-static_cast<int64_t>(accelMmS2[1]) * 1000LL) / 9806LL));
-                const int16_t gz = clampI16(static_cast<int32_t>((static_cast<int64_t>(accelMmS2[2]) * 1000LL) / 9806LL));
-                sink(ctx, gx, gy, gz, static_cast<int32_t>(orient));
-            }
-            __atomic_fetch_sub(&gAccelInFlight, 1u, __ATOMIC_ACQ_REL);
+        } else {
+            // Dynamic volume direction also depends on rotation before HID attaches.
+            legacyBridgeStep(lastOrient, sent);
         }
         IOSleep(100);
     }
