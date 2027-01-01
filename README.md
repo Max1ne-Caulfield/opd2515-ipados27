@@ -1,6 +1,7 @@
 # opd2515-ipados27
 
-<palign="center">
+<p
+align="center">
   <img src="docs/evidence/springboard.jpg" alt="iPadOS 27.0.1 on OPPO Pad Mini" width="420">
 </p>
 
