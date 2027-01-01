@@ -1,6 +1,6 @@
 # opd2515-ipados27
 
-<p align="center">
+<palign="center">
   <img src="docs/evidence/springboard.jpg" alt="iPadOS 27.0.1 on OPPO Pad Mini" width="420">
 </p>
 
@@ -11,23 +11,24 @@
 [![Status](https://img.shields.io/badge/only%20left-rotation%20%2B%20Apple%20ID-yellow)](.)
 [![Hardware](https://img.shields.io/badge/hardware%20layer-fully%20working-brightgreen)](.)
 [![License](https://img.shields.io/badge/license-MITNC--1.0-blue)](LICENSE)
-[![Clean-room](https://img.shields.io/badge/clean--room-100%25%20open%20source-orange)](.)
 
-Clean-room open-source **UniXNU Format-2** device repository for booting native **iPadOS 27.0.1 (`24A446`, arm64e, XNU `12377.121.6`)** on **OPPO Pad Mini (`OPD2515` / `OP6548L1`, Qualcomm Snapdragon 8 Gen 5 `SM8845P`, 12 GiB RAM / 256–512 GiB UFS 4.0)** with 100% non-destructive Android 16 dual-boot.
+Open-source **UniXNU Format-2** device repository for booting native **iPadOS 27.0.1 (`24A446`, arm64e, XNU `12377.121.6`)** on **OPPO Pad Mini (`OPD2515` / `OP6548L1`, Qualcomm Snapdragon 8 Gen 5 `SM8845P`, 12 GiB RAM / 256–512 GiB UFS 4.0)** with 100% non-destructive Android 16 dual-boot.
 
-> **Current snapshot (2026-12-30):** Hardware layer fully working — GPU, 120 Hz display, touch, multitasking gestures, lock/wake, Wi-Fi 7, Bluetooth, audio, charging, sensors. Files, icons and Control Center were fixed and verified on real device on 2026-12-30. Only auto-rotation and Apple ID sign-in remain. Everything is clean-room open source: kernel patches, platform drivers and build scripts are all in this repo — no black-box binaries.
+> **Current snapshot (2026-12-30):** Hardware layer fully working — GPU, 120 Hz display, touch, multitasking gestures, lock/wake, Wi-Fi 7, Bluetooth, audio, charging, sensors. Files, icons and Control Center were fixed and verified on real device on 2026-12-30. Only auto-rotation and Apple ID sign-in remain. Everything
+> is
+> open source: kernel patches, platform drivers and build scripts are all in this repo — no black-box binaries.
 
 ## 中文简介
 
-这是将原生 iPadOS 27.0.1（24A446）移植到 OPPO Pad Mini（OPD2515，SM8845P）的 clean-room UniXNU Format-2 设备仓库，Android 16 双系统无损共存，不分发 Apple IPSW、预编译内核或厂商固件。
+这是将原生 iPadOS 27.0.1（24A446）移植到 OPPO Pad Mini（OPD2515，SM8845P）的 UniXNU Format-2 设备仓库，Android 16 双系统无损共存，不分发 Apple IPSW、预编译内核或厂商固件。
 
-> **当前快照（2026-12-30）：** 硬件层已全部打通——GPU、120Hz 显示、触控、多任务手势、锁屏唤醒、Wi-Fi 7、蓝牙、音频、充电、传感器。Files、图标、控制中心已于 2026-12-30 实机修好。只差自动旋转和 Apple ID 登录两块。全部 clean-room 开源：内核补丁、平台驱动、构建脚本都在仓库里，没有黑盒二进制。
+> **当前快照（2026-12-30）：** 硬件层已全部打通——GPU、120Hz 显示、触控、多任务手势、锁屏唤醒、Wi-Fi 7、蓝牙、音频、充电、传感器。Files、图标、控制中心已于 2026-12-30 实机修好。只差自动旋转和 Apple ID 登录两块。全部开源：内核补丁、平台驱动、构建脚本都在仓库里，没有黑盒二进制。
 
 ## Status / 状态总览
 
 | 功能 | 状态 | 说明 |
 |---|---|---|
-| 双系统启动 | ✅ 已实测 | Android 16 无损共存，p17 ESP 持久启动 |
+| 双系统启动 | ✅ 已实测 | Android 16 无损共存，p17 ESP 持久启动 |  
 | GPU / Metal | ✅ 已实测 | Adreno 829，Turnip 驱动 |
 | 120Hz 显示 | ✅ 已实测 | 1680×2520 ProMotion |
 | 触控 / 多任务手势 | ✅ 已实测 | dot-pitch 根因已定位并修复 |
@@ -60,7 +61,8 @@ Clean-room open-source **UniXNU Format-2** device repository for booting native 
 - [Safety Redlines](#safety-redlines-non-negotiable)
 - [Upstream Credits](#upstream-credits--acknowledgments)
 
-> **Zero proprietary binaries**: This repository contains only open-source configurations, patches, scripts, and clean-room drivers. It does **not** distribute Apple IPSW/OS/Cryptex images, precompiled kernels, OPPO/Qualcomm vendor firmware blobs, or device-specific `unique-chip-id` / calibration files.
+> **Zero proprietary binaries**: This repository contains only open-source configurations, patches, scripts, and open-source
+> drivers. It does **not** distribute Apple IPSW/OS/Cryptex images, precompiled kernels, OPPO/Qualcomm vendor firmware blobs, or device-specific `unique-chip-id` / calibration files.
 
 > **Usage Restriction / 使用限制 — Claude (Anthropic) Prohibited**
 >
@@ -180,7 +182,11 @@ Built on top of the open-source work of:
 - [nansi00/UniXNU-opd2515](https://github.com/nansi00/UniXNU-opd2515) & [nansi00/UniXNU-sm8845-common](https://github.com/nansi00/UniXNU-sm8845-common)
 - [GuangYiDing/OPPO-Pad-Mini-macOS-Release](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release) (`BSD-2-Clause-Patent`)
 - [menglilongxia/UniXNU-liuqin-ipados27](https://github.com/menglilongxia/UniXNU-liuqin-ipados27) (24A446 ABI fixtures & Data seed tooling)
+- [aigogogo123/opd2515-ipados27-flasher](https://github.com/aigogogo123/opd2515-ipados27-flasher)
+(`patches/build69`
+patchset)
 
 ---
 
 *Last updated: 2026-12-30 · Hardware layer fully working · Only auto-rotation and Apple ID sign-in remain*
+
