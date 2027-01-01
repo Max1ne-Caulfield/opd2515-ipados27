@@ -38,7 +38,7 @@ extern "C" void native_touch_set_sink(void (*)(void *), void *) __attribute__((w
 // Optional hardware buttons fed by the board button driver: a mask of report 2 bits, sent on every change.
 extern "C" void native_buttons_set_sink(int (*)(void *, uint32_t), void *) __attribute__((weak_import));
 // Optional 3-axis accelerometer + tilt orientation fed by board IMU (Opd2515Sensors via Opd2515InputBridge).
-extern "C" void native_accel_set_sink(void (*)(void *, int16_t, int16_t, int16_t, int32_t), void *) __attribute__((weak_import));
+extern "C" void native_accel_set_sink(int (*)(void *, int16_t, int16_t, int16_t, int32_t), void *) __attribute__((weak_import));
 // motion-test-29: one sink for each motion device (opd2515_motion::Kind), same bridge.
 extern "C" int native_motion_set_sink(unsigned, void (*)(void *, int16_t, int16_t, int16_t, int32_t), void *) __attribute__((weak_import));
 // Optional touch digitizer fed by the board touch probe (kits/sheng/TouchProbe.cpp): finger set published with a seqlock.
@@ -322,7 +322,8 @@ class NativeHidInput : public IOHIDDevice {
     int prevIds[TOUCH_FINGERS]={-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
     int prevX[TOUCH_FINGERS]={},prevY[TOUCH_FINGERS]={};
     static unsigned transformCoordinate(int value,int maximum) {
-        if(value<0)value=0;if(value>=maximum)value=maximum-1;
+        if(value<0)value=0;
+        if(value>=maximum)value=maximum-1;
         return (unsigned)((long long)value*32767/(maximum-1));
     }
     // One finger set to the event driver. The touch thread (kits/sheng/TouchProbe.cpp) calls touchNotify after it publishes a frame; there is no timer
@@ -334,20 +335,29 @@ class NativeHidInput : public IOHIDDevice {
     static IOReturn touchAction(OSObject *owner,void *,void *,void *,void *) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return kIOReturnSuccess;
         const uint32_t delay=self->touchSend();
-        if(delay && self->timer)self->timer->setTimeoutMS(delay);
+        // Only expedite; the regular tick already handles slow retries.
+        if(delay && delay<1000u && !self->down && self->timer)self->timer->setTimeoutMS(delay);
         return kIOReturnSuccess;
+    }
+    // No periodic sender watches the seqlock. A colliding read or a driver
+    // which is still attaching must arm a timer, especially on the final lift.
+    uint32_t deferTouch() {
+        touchRetry=true;
+        if(retryCount<3u){++retryCount;return 8u;}
+        return 1000u;
     }
     uint32_t touchSend() {
         NativeHidInput *self=this;
-        if(!self->hasEventDriverCached())return 0u;
         uint32_t before=native_touch_seq;
-        if((before&1) || before==self->lastSeq)return 0u;
+        if(before & 1u)return deferTouch();
+        if(before==self->lastSeq){self->touchRetry=false;self->retryCount=0;return 0u;}
+        if(!self->hasEventDriverCached())return deferTouch();
         __asm__ volatile("dmb ish":::"memory");
         unsigned count=native_touch_count;if(count>TOUCH_FINGERS)count=TOUCH_FINGERS;
         int ids[TOUCH_FINGERS],xs[TOUCH_FINGERS],ys[TOUCH_FINGERS];
         for(unsigned i=0;i<count;++i){ids[i]=native_touch_ids[i];xs[i]=native_touch_xs[i];ys[i]=native_touch_ys[i];}
         __asm__ volatile("dmb ish":::"memory");
-        if(native_touch_seq!=before)return 0u;      // torn read: retry on the next tick
+        if(native_touch_seq!=before)return deferTouch();
         // Opd2515InputBridge normalizes Goodix GT9966 (1680 x 2520) into 0..32767 on both axes.
         unsigned char report[1+TOUCH_FINGERS*6+1]={3};
         unsigned slot=0;
@@ -384,20 +394,8 @@ class NativeHidInput : public IOHIDDevice {
         native_hid_input_observed(6,result);
         // Only advance lastSeq and the previous-contact set on successful delivery.
         if(result!=kIOReturnSuccess){
-            self->touchRetry=true;
-            if(self->retrySeq!=before){ self->retrySeq=before; self->retryCount=0; }
-            if(self->touchOnly || self->touchEnabled){
-                if(self->retryCount<3){
-                    ++self->retryCount;
-                    return 8u;
-                }
-                if(slot>downCount){
-                    // A lift may be the last frame even if other contacts remain stationary.
-                    return 1000u;
-                }
-            }
-            self->retryCount=0;
-            return 0u;
+            if(self->retrySeq!=before){self->retrySeq=before;self->retryCount=0;}
+            return deferTouch();
         }
         self->lastSeq=before;
         self->touchRetry=false;
@@ -437,11 +435,11 @@ class NativeHidInput : public IOHIDDevice {
         return result;
     }
     struct SensorSample { int16_t gx, gy, gz; int32_t orient; };
-    static void sensorNotify(void *context,int16_t gx,int16_t gy,int16_t gz,int32_t orient) {
+    static int sensorNotify(void *context,int16_t gx,int16_t gy,int16_t gz,int32_t orient) {
         NativeHidInput *self=static_cast<NativeHidInput *>(context);
-        if(!self || !self->inputLoop)return;
+        if(!self || !self->inputLoop)return kIOReturnNotReady;
         SensorSample s={gx,gy,gz,orient};
-        self->inputLoop->runAction(&NativeHidInput::sensorAction,self,&s);
+        return static_cast<int>(self->inputLoop->runAction(&NativeHidInput::sensorAction,self,&s));
     }
     static IOReturn sensorAction(OSObject *owner,void *arg,void *,void *,void *) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);
@@ -453,14 +451,12 @@ class NativeHidInput : public IOHIDDevice {
             return kIOReturnNotReady;
         }
         // Report 4: 3D Accelerometer (milli-g, little-endian int16 x3)
-        unsigned char accelRep[7]={
-            4,
-            static_cast<unsigned char>(s->gx & 0xff), static_cast<unsigned char>((s->gx >> 8) & 0xff),
-            static_cast<unsigned char>(s->gy & 0xff), static_cast<unsigned char>((s->gy >> 8) & 0xff),
-            static_cast<unsigned char>(s->gz & 0xff), static_cast<unsigned char>((s->gz >> 8) & 0xff),
-        };
+        unsigned char accelRep[opd2515_motion::kVectorReportBytes];
+        opd2515_motion::packVector(opd2515_motion::kAccel,s->gx,s->gy,s->gz,accelRep);
+        IOReturn accelRc=kIOReturnNoMemory;
         if(IOBufferMemoryDescriptor *buf=IOBufferMemoryDescriptor::withBytes(accelRep,sizeof(accelRep),kIODirectionNone)) {
             const IOReturn rc=self->submitReport(buf);
+            accelRc=rc;
             static uint32_t sR4Logs=0;
             if(sR4Logs<4){++sR4Logs;sm8845_usbcon_printf("[hid-sns] r4 rc=0x%x g=(%d,%d,%d) orient=%d\r\n",(unsigned)rc,s->gx,s->gy,s->gz,s->orient);}
             buf->release();
@@ -510,7 +506,11 @@ class NativeHidInput : public IOHIDDevice {
                 }
             }
         }
-        return kIOReturnSuccess;
+        // The bridge only remembers fully delivered snapshots. A failed tilt
+        // or discrete report keeps its individual last-success marker intact.
+        if(s->orient>=0 && s->orient<=3 && (self->lastTiltOrient!=s->orient || self->lastCmOrient!=s->orient))
+            return kIOReturnNotReady;
+        return accelRc;
     }
     int32_t lastTiltOrient=-1;
     int32_t lastCmOrient=-1;
@@ -711,24 +711,14 @@ class NativeHidInput : public IOHIDDevice {
             source->setTimeoutMS(5000);
             return;
         }
-        if(self->touchOnly){
-            if(self->touchRetry){
-                const uint32_t delay=self->touchSend();
-                source->setTimeoutMS(delay?delay:1000u);
-            }else{
-                native_hid_live_checkpoint(self);
-                source->setTimeoutMS(1000u);
-            }
-            return;
-        }
-        if(self->touchRetry){
+        // A persistent retry must not starve the one-second digitizer
+        // registration check or hold a button down on a composite device.
+        if(self->touchRetry && (self->touchOnly || !self->down)) {
             const uint32_t delay=self->touchSend();
-            if(delay){
-                source->setTimeoutMS(delay);
-                return;
-            }
+            if(delay && delay<1000u){source->setTimeoutMS(delay);return;}
         }
-        if(self->touchEnabled)native_hid_live_checkpoint(self);
+        if(self->touchOnly || self->touchEnabled)native_hid_live_checkpoint(self);
+        if(self->touchOnly){source->setTimeoutMS(1000u);return;}
         if(!self->down && !hasEventDriver(self,4)) {
             native_hid_input_observed(3,0);
             source->setTimeoutMS(1000);

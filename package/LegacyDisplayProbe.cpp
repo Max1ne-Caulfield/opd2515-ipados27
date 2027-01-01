@@ -123,7 +123,8 @@ bool opd2515_scanout_start(void) {
 // to use the global fence for both polling and the interrupt wakeup.
 bool opd2515_gpu_agx_up(void);
 void opd2515_gpu_agx_status(uint32_t *, uint32_t *, uint32_t *, uint32_t *);
-void opd2515_gpu_register_display_wake(void (*)(void *), void *);
+bool opd2515_gpu_register_display_wake(void (*)(void *), void *);
+bool opd2515_gpu_teardown_display_watch(void *);
 void opd2515_gpu_arm_display_watch(uint32_t, uint32_t, uint32_t, bool);
 void opd2515_gpu_disarm_display_watch(void);
 
@@ -151,8 +152,11 @@ bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, NativeAdrenoSurfa
     opd2515_gpu_agx_status(nullptr, &info->recovery_epoch, &info->global_submitted, &info->global_retired);
     return true;
 }
-void native_adreno_register_display_wake(void (*cb)(void *), void *ctx) {
-    opd2515_gpu_register_display_wake(cb, ctx);
+bool native_adreno_register_display_wake(void (*cb)(void *), void *ctx) {
+    return opd2515_gpu_register_display_wake(cb, ctx);
+}
+bool native_adreno_teardown_display_watch(void *ctx) {
+    return opd2515_gpu_teardown_display_watch(ctx);
 }
 void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t target, bool) {
     opd2515_gpu_arm_display_watch(0, 0, target, false);

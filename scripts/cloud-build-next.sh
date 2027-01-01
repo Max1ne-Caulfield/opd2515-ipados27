@@ -32,7 +32,9 @@ chmod -R u+w "$TREE/kits/opd2515" "$TREE/build/native-legacy-display" "$TREE/bui
 rm -rf "$OUT_DIR/userland"
 mkdir -p "$OUT_DIR/kernel" "$OUT_DIR/userland" /tmp/lockwake-build
 
+BOARD_KEY="$(python3 "$REPO_DIR/scripts/driver-inputs.py" key)"
 if [ -f "$OUT_DIR/kernel/kernel-staged.macho" ] && [ "${FORCE_KERNEL_REBUILD:-0}" != "1" ] && \
+   python3 "$REPO_DIR/scripts/driver-inputs.py" check "$OUT_DIR/kernel/kernel-staged.macho" "$BOARD_KEY" && \
    python3 "$REPO_DIR/scripts/incr-compile-drivers.py" gate --kernel "$OUT_DIR/kernel/kernel-staged.macho" >/dev/null 2>&1; then
   echo "[1-5/7] Reusing already-built & gate-verified $OUT_DIR/kernel/kernel-staged.macho"
   python3 "$REPO_DIR/scripts/incr-compile-drivers.py" gate --kernel "$OUT_DIR/kernel/kernel-staged.macho"
@@ -40,16 +42,13 @@ else
   rm -rf "$OUT_DIR/kernel"
   mkdir -p "$OUT_DIR/kernel"
 
-echo "[1/7] Installing 6 merged package/* sources into $TREE/kits/opd2515 ..."
-for f in BootWatchdogPolicy.c HidInputProbe.cpp NativeHidInput.cpp Opd2515InputBridge.cpp Opd2515MotionHid.h Opd2515Sensors.cpp; do
-  python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[2]).write_bytes(pathlib.Path(sys.argv[1]).read_bytes())' \
-    "$REPO_DIR/package/$f" "$TREE/kits/opd2515/$f"
-done
+echo "[1/7] Installing board kernel sources into $TREE/kits/opd2515 ..."
+python3 "$REPO_DIR/scripts/driver-inputs.py" stage "$TREE/kits/opd2515"
 
 echo "[2/7] Applying 7-file C-only XNU incremental fixes (0 headers touched) ..."
 python3 "$REPO_DIR/scripts/apply-incremental-xnu-fixes.py" "$TREE/.cache/xnu-work"
 
-echo "[3/7] Incrementally compiling BootWatchdogPolicy.o + 4 HID/sensor C++ objects & PAC vtable bindings ..."
+echo "[3/7] Incrementally compiling BootWatchdogPolicy.o + HID/sensor, audio and video objects & PAC vtable bindings ..."
 python3 "$REPO_DIR/scripts/incr-compile-drivers.py" drivers --tree "$TREE"
 
 echo "[4/7] Running recursive XNU dry-run check & incremental link ..."
@@ -265,6 +264,7 @@ UNIXNU_XNU_ARCH=arm64e UNIXNU_IOS_VERSION=27.0 \
 rm -f "$OUT_DIR/kernel/kernel.macho"
 
 python3 "$REPO_DIR/scripts/incr-compile-drivers.py" gate --kernel "$OUT_DIR/kernel/kernel-staged.macho"
+python3 "$REPO_DIR/scripts/driver-inputs.py" record "$OUT_DIR/kernel/kernel-staged.macho" "$BOARD_KEY"
 rm -f "$OUT_DIR/kernel/kernel.json" "$OUT_DIR/kernel/kernel.map.json"
 fi
 

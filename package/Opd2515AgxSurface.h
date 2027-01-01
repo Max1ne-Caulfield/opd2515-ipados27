@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  *
  * IOSurfaceLock waits until the GPU has finished writing the surface. The part that needs no kernel, shared by the driver
- * (Opd2515AgxAccelerator.cpp) and the host test (tests/agx_surface_host_test.cpp, against a model of IOSurface.kext).
+ * (Opd2515AgxAccelerator.cpp) and the host test (tests/host/surface.cpp, with simulated completion/time).
  *
  * How IOSurface does it: a surface has a list of "device caches", one for each device that uses it, and one of them can be the
  * current one: that device wrote the surface last. A CPU lock (IOSurface::lockSurface, reached only from IOSurface's own user
@@ -211,22 +211,24 @@ struct Stats {
 };
 
 template <class Os>
-void waitForWriter(Os &os, const Table &t, Stats &s, const void *cache) {
+int waitForWriter(Os &os, const Table &t, Stats &s, const void *cache) {
     uint32_t fence = 0;
     __atomic_add_fetch(&s.asked, 1u, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (!lastWrite(t, cache, &fence) || os.done(fence)) return;
+    if (!lastWrite(t, cache, &fence) || os.done(fence)) return 0;
     const uint64_t began = os.now();
-    const bool ok = os.wait(fence, os.limitMs()) == 0;
+    const int result = os.wait(fence, os.limitMs());
     const uint64_t took = os.now() - began;
     __atomic_add_fetch(&s.waited, 1u, __ATOMIC_RELAXED);
-    if (!ok) __atomic_add_fetch(&s.late, 1u, __ATOMIC_RELAXED);
+    if (result) __atomic_add_fetch(&s.late, 1u, __ATOMIC_RELAXED);
     __atomic_add_fetch(&s.waitedAbs, took, __ATOMIC_RELAXED);
     if (took > __atomic_load_n(&s.longestAbs, __ATOMIC_RELAXED)) __atomic_store_n(&s.longestAbs, took, __ATOMIC_RELAXED);
+    return result;
 }
 
 // The cache's control function. 2, 3 and 9 come without the surface's lock. Everything else is not for us; 4 (the cache goes) and 5
-// come with it, and must do nothing. A wait that ran out counts as over: the lock returns, as it always did, and is counted.
+// come with it, and must do nothing. A CPU-lock wait that ran out still returns as before and is counted.
+// A shared-event signal is different: never advertise completion when the writer wait failed.
 template <class Os>
 void control(Os &os, const Table &t, Stats &s, void *cache, uint32_t operation, uint64_t argument) {
     if (operation == kCacheWait) {
@@ -235,9 +237,8 @@ void control(Os &os, const Table &t, Stats &s, void *cache, uint32_t operation, 
         os.release(cache);
     } else if (operation == kCacheSignal) {
         SignalRequest *const r = reinterpret_cast<SignalRequest *>(static_cast<uintptr_t>(argument));
-        waitForWriter(os, t, s, cache);
-        os.signal(r->event, r->value);
-        r->result = 0;
+        r->result = waitForWriter(os, t, s, cache);
+        if (r->result == 0) os.signal(r->event, r->value);
     }
 }
 

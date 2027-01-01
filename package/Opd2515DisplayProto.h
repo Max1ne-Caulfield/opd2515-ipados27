@@ -340,6 +340,9 @@ struct DpuVblankIo {
     void (*pause)(void *cookie);
 };
 
+// Callback contract: fixed, non-sleeping, non-reentrant wake notification only
+// (the panel IOInterruptEventSource). It runs under the same IRQ-safe spinlock
+// as register/unregister and must not take IOCommandGate or re-enter vblank APIs.
 typedef void (*DpuVblankCallback)(void *ctx);
 
 struct DpuVblankState {
@@ -500,7 +503,11 @@ inline bool vblankSuspendAndDrain(DpuVblankState *st, uint32_t maxSpins = kVblan
 
 // L-20 two-phase teardown barrier:
 //   Phase 1 (under IRQ-safe spinlock): disarm, clear callback/context, mask INTF_1 RD_PTR & GIC SPI 83.
-//   Phase 2 (outside spinlock, IRQs enabled): drain inFlightIsr == 0 before caller releases wake source.
+//           This serializes with the notify callback that runs under the same lock, so
+//           once phase 1 returns cbCtx can no longer be invoked and is safe to release.
+//   Phase 2 (outside spinlock, IRQs enabled): wait for the whole ISR tail (inFlightIsr == 0).
+//           The return value reports only that ISR tail drain; false means the tail is
+//           still unwinding and must not be reported as an ISR drain.
 inline bool vblankUnregisterAndDrain(DpuVblankState *st, uint32_t maxSpins = kVblankDrainMaxSpins) {
     if (!st) return true;
     {
@@ -553,65 +560,62 @@ inline void vblankTripSpuriousGuardLocked(DpuVblankState *st) {
 }
 
 // Primary ISR for MDSS GIC SPI 83 (INTID 115). Never clears non-RD_PTR bits.
-// Runs callback outside the spinlock (while still tracked by inFlightIsr) to avoid lock-order
-// inversion with IOWorkLoop/IOInterruptEventSource and guarantee L-20 teardown drain safety.
+// Invokes the fixed notify callback while holding the vblank IRQ lock, so
+// vblankUnregisterAndDrain phase 1 serializes with it before releasing cbCtx.
+// inFlightIsr still tracks the complete ISR tail for the L-20 drain barrier.
 inline void vblankHandleIrq(DpuVblankState *st) {
     if (!st || !st->io.rdMdss || !st->io.wrMdss) return;
     ScopedVblankIsrFlight flight(st);
-    DpuVblankCallback invokeCb = nullptr;
-    void *invokeCtx = nullptr;
-    {
-        ScopedVblankIsrLock guard(st);
-        if (__atomic_load_n(&st->attached, __ATOMIC_ACQUIRE) == 0u) return;
+    ScopedVblankIsrLock guard(st);
+    if (__atomic_load_n(&st->attached, __ATOMIC_ACQUIRE) == 0u) return;
 
-        const uint32_t hwStat = st->io.rdMdss(st->io.cookie, kMdssHwIntrStatusOff);
-        if (hwStat == 0u) {
-            // Benign late GIC delivery raced with thread-side disarm/CLR: IRQ line is already low.
-            __atomic_fetch_add(&st->emptyIrqs, 1u, __ATOMIC_RELAXED);
-            if (__atomic_load_n(&st->armed, __ATOMIC_ACQUIRE) == 0u || !vblankCanRunHw(st)) {
-                vblankWriteRdPtrMaskLocked(st, false, false);
-            }
-            return;
+    const uint32_t hwStat = st->io.rdMdss(st->io.cookie, kMdssHwIntrStatusOff);
+    if (hwStat == 0u) {
+        // Benign late GIC delivery raced with thread-side disarm/CLR: IRQ line is already low.
+        __atomic_fetch_add(&st->emptyIrqs, 1u, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&st->armed, __ATOMIC_ACQUIRE) == 0u || !vblankCanRunHw(st)) {
+            vblankWriteRdPtrMaskLocked(st, false, false);
         }
-
-        if ((hwStat & kMdssIntrMdpBit) == 0u) {
-            // Peer MDSS block (e.g. DSI/DP) sharing level-high GIC SPI 83.
-            // Decoupled from MDP spurious counter so peer IRQs never poison VBlank;
-            // bounded by an independent high-water storm guard against unclaimed level-high storms.
-            __atomic_fetch_add(&st->nonMdpIrqs, 1u, __ATOMIC_RELAXED);
-            __atomic_store_n(&st->nonMdpLastMask, hwStat, __ATOMIC_RELAXED);
-            __atomic_fetch_or(&st->nonMdpSeenMask, hwStat, __ATOMIC_RELAXED);
-            const uint32_t streak = __atomic_fetch_add(&st->nonMdpStreak, 1u, __ATOMIC_RELAXED) + 1u;
-            if (streak > kVblankMaxNonMdpStorm) {
-                __atomic_store_n(&st->nonMdpStorm, 1u, __ATOMIC_RELEASE);
-                __atomic_store_n(&st->faulted, 1u, __ATOMIC_RELEASE);
-                vblankWriteRdPtrMaskLocked(st, false, true);
-            }
-            return;
-        }
-
-        const uint32_t tearStat = st->io.rdMdss(st->io.cookie, kIntf1TearIntrStatOff);
-        if ((tearStat & kIntf1TearIrqRdPtr) != 0u) {
-            st->io.wrMdss(st->io.cookie, kIntf1TearIntrClrOff, kIntf1TearIrqRdPtr);
-            if (st->io.barrier) st->io.barrier(st->io.cookie);
-            const uint64_t ts = st->io.nowAbs ? st->io.nowAbs(st->io.cookie) : 0ULL;
-            __atomic_store_n(&st->lastVblankAbs, ts, __ATOMIC_RELEASE);
-            __atomic_store_n(&st->spuriousStreak, 0u, __ATOMIC_RELAXED);
-            __atomic_store_n(&st->nonMdpStreak, 0u, __ATOMIC_RELAXED);
-            __atomic_fetch_add(&st->irqCount, 1u, __ATOMIC_RELAXED);
-
-            if (__atomic_load_n(&st->armed, __ATOMIC_ACQUIRE) != 0u && vblankCanRunHw(st)) {
-                invokeCb = __atomic_load_n(&st->cb, __ATOMIC_ACQUIRE);
-                invokeCtx = __atomic_load_n(&st->cbCtx, __ATOMIC_ACQUIRE);
-            } else {
-                __atomic_fetch_add(&st->disarmedIrqs, 1u, __ATOMIC_RELAXED);
-                vblankWriteRdPtrMaskLocked(st, false, false);
-            }
-        } else {
-            vblankTripSpuriousGuardLocked(st);
-        }
+        return;
     }
-    if (invokeCb) invokeCb(invokeCtx);
+
+    if ((hwStat & kMdssIntrMdpBit) == 0u) {
+        // Peer MDSS block (e.g. DSI/DP) sharing level-high GIC SPI 83.
+        // Decoupled from MDP spurious counter so peer IRQs never poison VBlank;
+        // bounded by an independent high-water storm guard against unclaimed level-high storms.
+        __atomic_fetch_add(&st->nonMdpIrqs, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&st->nonMdpLastMask, hwStat, __ATOMIC_RELAXED);
+        __atomic_fetch_or(&st->nonMdpSeenMask, hwStat, __ATOMIC_RELAXED);
+        const uint32_t streak = __atomic_fetch_add(&st->nonMdpStreak, 1u, __ATOMIC_RELAXED) + 1u;
+        if (streak > kVblankMaxNonMdpStorm) {
+            __atomic_store_n(&st->nonMdpStorm, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&st->faulted, 1u, __ATOMIC_RELEASE);
+            vblankWriteRdPtrMaskLocked(st, false, true);
+        }
+        return;
+    }
+
+    const uint32_t tearStat = st->io.rdMdss(st->io.cookie, kIntf1TearIntrStatOff);
+    if ((tearStat & kIntf1TearIrqRdPtr) != 0u) {
+        st->io.wrMdss(st->io.cookie, kIntf1TearIntrClrOff, kIntf1TearIrqRdPtr);
+        if (st->io.barrier) st->io.barrier(st->io.cookie);
+        const uint64_t ts = st->io.nowAbs ? st->io.nowAbs(st->io.cookie) : 0ULL;
+        __atomic_store_n(&st->lastVblankAbs, ts, __ATOMIC_RELEASE);
+        __atomic_store_n(&st->spuriousStreak, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&st->nonMdpStreak, 0u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&st->irqCount, 1u, __ATOMIC_RELAXED);
+
+        if (__atomic_load_n(&st->armed, __ATOMIC_ACQUIRE) != 0u && vblankCanRunHw(st)) {
+            const DpuVblankCallback invokeCb = __atomic_load_n(&st->cb, __ATOMIC_ACQUIRE);
+            void *const invokeCtx = __atomic_load_n(&st->cbCtx, __ATOMIC_ACQUIRE);
+            if (invokeCb) invokeCb(invokeCtx);
+        } else {
+            __atomic_fetch_add(&st->disarmedIrqs, 1u, __ATOMIC_RELAXED);
+            vblankWriteRdPtrMaskLocked(st, false, false);
+        }
+    } else {
+        vblankTripSpuriousGuardLocked(st);
+    }
 }
 
 // Helper for NativeLegacyDisplay retireSwap() wedge recovery:

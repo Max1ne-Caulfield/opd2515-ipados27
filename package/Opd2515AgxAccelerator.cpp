@@ -1480,19 +1480,39 @@ agx_surface_watch(void * accelerator, uint32_t id, task_t task, const opd2515_su
 	OSObject * const root = agx_surface_root();
 	OSObject * surface;
 	int slot = -1;
+	opd2515_surface::Entry * entries = __atomic_load_n(&agx_watched.entries, __ATOMIC_ACQUIRE);
 
-	if (__atomic_load_n(&agx_watched.entries, __ATOMIC_ACQUIRE) == NULL && agx_clients_lock_get() != NULL) {
+	/*
+	 * The table and its lock are made together, once, under agx_clients_lock (a lock the GPU's way down takes before
+	 * a connection's, never after it): the single release store of `entries` publishes both, and when either
+	 * allocation fails what was made is given back before the lock is let go, so a retry starts from nothing.
+	 * The lock is reached only through a slot of the table (attach() here, detach()/wrote() from a buffer's watch
+	 * slot), and the store that publishes the table was after the lock and size were written.
+	 */
+	if (entries == NULL && agx_clients_lock_get() != NULL) {
 		IOLockLock(agx_clients_lock);
-		if (agx_watched.entries == NULL) {
-			opd2515_surface::Entry * e = IONewZero(opd2515_surface::Entry, opd2515_surface::kTableEntries);
+		entries = __atomic_load_n(&agx_watched.entries, __ATOMIC_ACQUIRE);
+		if (entries == NULL) {
+			opd2515_surface::Entry * table = IONewZero(opd2515_surface::Entry, opd2515_surface::kTableEntries);
+			IOLock * lock = table != NULL ? IOLockAlloc() : NULL;
 
-			agx_watched_lock = e != NULL ? IOLockAlloc() : NULL;
-			agx_watched.size = opd2515_surface::kTableEntries;
-			__atomic_store_n(&agx_watched.entries, agx_watched_lock != NULL ? e : NULL, __ATOMIC_RELEASE);
+			if (table != NULL && lock != NULL) {
+				agx_watched_lock = lock;
+				agx_watched.size = opd2515_surface::kTableEntries;
+				__atomic_store_n(&agx_watched.entries, table, __ATOMIC_RELEASE);
+				entries = table;
+			} else {
+				if (lock != NULL) {
+					IOLockFree(lock);
+				}
+				if (table != NULL) {
+					IODelete(table, opd2515_surface::Entry, opd2515_surface::kTableEntries);
+				}
+			}
 		}
 		IOLockUnlock(agx_clients_lock);
 	}
-	if (agx_watched.entries != NULL && accelerator != NULL && root != NULL && (surface = agx_surface_lookup(root, id, task)) != NULL) {
+	if (entries != NULL && accelerator != NULL && root != NULL && (surface = agx_surface_lookup(root, id, task)) != NULL) {
 		if (agx_surface_holds(surface, import)) {
 			slot = opd2515_surface::attach(os, agx_watched, agx_watch_stats, surface);
 		} else {
@@ -2370,9 +2390,18 @@ AGXDeviceUserClient::stop(void)
 bool
 AGXDeviceUserClient::shut(void)
 {
-	AGXBo * gone = NULL;
-	uint32_t n = 0, cap = 0;
+	AGXBo * table;
+	uint32_t cap;
 
+	/*
+	 * The buffer table is handed over as it is, never copied: no allocation stands between a close and the release
+	 * of its buffers (the one that did, gone = IONewZero, lost every buffer of the table when it failed). closed_ is
+	 * set and the table taken under lock_; releaseBo() and the surface watch drops run outside it, and whichever call
+	 * took the table deletes it after them. A slot unmapAll() kept on purpose (its unmap's TLB sync unfinished, or a
+	 * fence that never came) has memory == NULL and is not released here: its pages stay wired, as before.
+	 * From the swap on this connection has no table (bos_ NULL, cap_ 0): every bos_/cap_ reader holds lock_ and sees
+	 * closed_ first, and the unlocked readers (run's early answer, clientMemoryForType's status page) touch neither.
+	 */
 	IOLockLock(lock_);
 	if (closed_) {
 		IOLockUnlock(lock_);
@@ -2381,29 +2410,24 @@ AGXDeviceUserClient::shut(void)
 	closed_ = true;
 	if (live_) {
 		unmapAll(true);
-		cap = cap_;
-		gone = cap != 0 ? IONewZero(AGXBo, cap) : NULL;
-		for (uint32_t i = 0; i < cap_; i++) {
-			if (((bos_[i].handle != 0 && bos_[i].memory != NULL) || bos_[i].watch != 0) && gone != NULL) {
-				gone[n++] = bos_[i];
-			}
-			if (gone != NULL) {
-				bzero(&bos_[i], sizeof(bos_[i]));
-			}
-		}
-		count_ = 0;
 	}
+	table = bos_;
+	cap = cap_;
+	bos_ = NULL;
+	cap_ = 0;
+	count_ = 0;
 	IOLockUnlock(lock_);
-	for (uint32_t i = 0; i < n; i++) {
-		if (gone[i].handle != 0 && gone[i].memory != NULL) {
-			(void)releaseBo(gone[i].memory, gone[i].view, gone[i].hold, gone[i].bytes, !gone[i].imported, gone[i].cc);
+	for (uint32_t i = 0; table != NULL && i < cap; i++) {
+		if (table[i].handle != 0 && table[i].memory != NULL) {
+			(void)releaseBo(table[i].memory, table[i].view, table[i].hold, table[i].bytes, !table[i].imported,
+			    table[i].cc);
 		}
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-		agx_surface_unwatch(gone[i].watch);
+		agx_surface_unwatch(table[i].watch);
 #endif
 	}
-	if (gone != NULL) {
-		IODelete(gone, AGXBo, cap);
+	if (table != NULL) {
+		IODelete(table, AGXBo, cap);
 	}
 	if (live_) {
 		IOLockLock(agx_clients_lock);

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Cloud Mac helper for next-fix-3:
-#   Mode 'drivers': incrementally compiles BootWatchdogPolicy.o + the 4 modified C++ files
+#   Mode 'drivers': incrementally compiles BootWatchdogPolicy.o + the modified C++ files
 #                   (NativeHidInput + PAC vtable bindings, HidInputProbe, Opd2515InputBridge,
-#                   Opd2515Sensors), audits objects, and updates libShengSourceStorage.a and
+#                   Opd2515Sensors, audio and Iris video), audits objects, and updates libShengSourceStorage.a and
 #                   libNativeLegacyDisplay.late.a in place without touching unrelated objects.
 #   Mode 'gate':    verifies kernel-staged.macho static anti-brick invariants.
 from concurrent.futures import ThreadPoolExecutor
@@ -33,6 +33,18 @@ def load_mod(name: str, path: Path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def rebuild_surface_driver(kits, out, llvm, compile_cpp):
+    """Match the existing full-build constructor handling and archive member name."""
+    obj = out / "Opd2515AgxAccelerator.o"
+    late = out / "Opd2515AgxAccelerator.late.o"
+    ctor = "__GLOBAL__sub_I_Opd2515AgxAccelerator.cpp"
+    compile_cpp(kits / "Opd2515AgxAccelerator.cpp", obj, werror=False)
+    run([llvm / "llvm-objcopy", "--remove-section=__DATA,__mod_init_func",
+         "--globalize-symbol=" + ctor, obj, late])
+    assert any(n == ctor and (k & 1) and (k & 14) for n, _, k in object_symbols(late.read_bytes()))
+    return late
 
 
 def discriminator(name: str) -> int:
@@ -184,7 +196,7 @@ def do_drivers(tree: Path):
     out = tree / "build/native-legacy-display"
     r_cpp = json.loads((obj_root / "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json").read_text().strip().rstrip(","))
 
-    def compile_cpp(src: Path, dst: Path, extra=(), prepend=()):
+    def compile_cpp(src: Path, dst: Path, extra=(), prepend=(), werror=True):
         cmd, args, i = [], r_cpp["arguments"], 0
         while i < len(args):
             val = args[i]
@@ -206,7 +218,7 @@ def do_drivers(tree: Path):
                 cmd.append(val)
             i += 1
         cmd += [
-            "-Wall", "-Wextra", "-Werror",
+            "-Wall", "-Wextra", *(["-Werror"] if werror else []),
             "-Wno-unknown-warning-option", "-Wno-unused-parameter", "-Wno-unnecessary-virtual-specifier",
             "-Wno-c99-designator", "-Wno-reorder-init-list",
             "-Wno-deprecated-enum-enum-conversion", "-Wno-deprecated-anon-enum-enum-conversion",
@@ -302,7 +314,7 @@ def do_drivers(tree: Path):
     # Recompiling these non-late-stripped cold-path board TUs with -Os recovers ~35-45 KiB of
     # com.apple.kernel __TEXT_EXEC so native code stays comfortably below collection __DATA
     # (0xfffffff00b834000) during XnuPrelink layout.
-    modified_stems = ("HidInputProbe", "Opd2515InputBridge", "Opd2515Sensors")
+    modified_stems = ("HidInputProbe", "Opd2515InputBridge", "Opd2515Sensors", "Opd2515Audio27")
     cold_size_stems = tuple(
         stem
         for stem in (
@@ -316,13 +328,28 @@ def do_drivers(tree: Path):
         if (kits / f"{stem}.cpp").is_file()
     )
     all_cpp_stems = (*modified_stems, *cold_size_stems)
-    with ThreadPoolExecutor(max_workers=min(6, len(all_cpp_stems))) as pool:
+    iris = kits / "qcom_iris"
+    video_obj = out / "iris_VtHost.o"
+    smmu = tree / "kits/ArmSmmu4K"
+    if not smmu.is_dir():
+        smmu = tree / "drivers/ArmSmmu4K"
+    if not smmu.is_dir():
+        raise SystemExit("ArmSmmu4K component missing from warm tree")
+    video_flags = ("-I", str(iris / "include"), "-I", str(iris / "kernel"),
+                   "-I", str(iris / "shim"), "-I", str(iris / "deps/linux/drivers/media/platform/qcom/iris"),
+                   "-I", str(smmu))
+    with ThreadPoolExecutor(max_workers=min(6, len(all_cpp_stems) + 1)) as pool:
         futs = [pool.submit(compile_cpp, kits / f"{stem}.cpp", out / f"{stem}.o") for stem in all_cpp_stems]
+        # As in the full build: vendor Iris C++ has existing warnings.
+        futs.append(pool.submit(compile_cpp, iris / "kernel/VtHost.cpp", video_obj, video_flags, werror=False))
         for fut in futs:
             fut.result()
 
+    surface_late = rebuild_surface_driver(kits, out, llvm, compile_cpp)
+
     # Audit stack & MMIO invariants on all recompiled OPD2515-owned objects
     audited_objs = [out / f"{stem}.o" for stem in all_cpp_stems if stem != "HidInputProbe"]
+    audited_objs.extend((video_obj, surface_late))
     audit_mod = load_mod("driver_obj_audit", tree / "scripts/driver_obj_audit.py")
     _, mmio_cnt, errs = audit_mod.audit_objects(
         audited_objs,
@@ -340,6 +367,8 @@ def do_drivers(tree: Path):
         out / "hid-bindings.o",
         out / "hid-addresses.o",
         *(out / f"{stem}.o" for stem in all_cpp_stems),
+        video_obj,
+        surface_late,
     ]
     run(["xcrun", "ar", "r", disp_ar, *replace_objs], env=env_ar)
     run(["xcrun", "ranlib", disp_ar], env=env_ar)

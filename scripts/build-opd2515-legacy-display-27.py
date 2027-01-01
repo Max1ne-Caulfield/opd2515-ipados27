@@ -71,6 +71,43 @@ def sha(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
 
+def archive_manifest(path):
+    """Return ordered [member, sha256] entries of a BSD/GNU ar archive."""
+    path = Path(path)
+    data = path.read_bytes()
+    require(data.startswith(b'!<arch>\n'), f'Not an ar archive: {path}')
+    entries, pos = [], 8
+    while pos < len(data):
+        require(pos + 60 <= len(data), f'Truncated ar header: {path}')
+        header = data[pos:pos + 60]
+        require(header[58:60] == b'`\n', f'Bad ar header: {path}')
+        try:
+            size = int(header[48:58].decode('ascii').strip())
+        except ValueError:
+            raise SystemExit(f'Bad ar member size: {path}')
+        body = data[pos + 60:pos + 60 + size]
+        require(len(body) == size, f'Truncated ar member: {path}')
+        pos += 60 + size + (size & 1)
+        name = header[:16].decode('ascii', 'replace').rstrip()
+        if name.startswith('#1/'):
+            try:
+                name_len = int(name[3:])
+            except ValueError:
+                raise SystemExit(f'Bad ar long name: {path}')
+            require(name_len <= len(body), f'Truncated ar long name: {path}')
+            name = body[:name_len].rstrip(b'\0').decode('ascii')
+            body = body[name_len:]
+        elif name in ('/', '//'):
+            continue
+        else:
+            name = name.rstrip('/')
+        if name.startswith('__.SYMDEF'):
+            continue
+        require(name, f'Empty ar member name: {path}')
+        entries.append([name, hashlib.sha256(body).hexdigest()])
+    return entries
+
+
 def run_parallel(tasks):
     with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as ex:
         futs = [ex.submit(fn, *a) for fn, *a in tasks]
@@ -346,6 +383,44 @@ def stage_display(original):
             old = text[start:text.index(until, start)]
         text = text.replace(old, new, 1)
 
+    replace('extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx),void *ctx) __attribute__((weak_import));',
+            'extern "C" bool native_adreno_register_display_wake(void (*cb)(void *ctx),void *ctx);\n'
+            'extern "C" bool native_adreno_teardown_display_watch(void *ctx);')
+    replace('        auto *d=static_cast<NativeLegacyDisplay *>(ctx);\n'
+            '        if(d && d->fenceWakeSource)d->fenceWakeSource->interruptOccurred(nullptr,nullptr,0);',
+            '        auto *irq=static_cast<IOInterruptEventSource *>(ctx);\n'
+            '        if(irq)irq->interruptOccurred(nullptr,nullptr,0);')
+    replace('        if(gopFenceIrq && &native_adreno_register_display_wake) {', '        if(gopFenceIrq) {')
+    replace('                    native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);',
+            '                    if(!native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,fenceWakeSource)) {\n'
+            '                        fenceWakeSource->disable();loop->removeEventSource(fenceWakeSource);\n'
+            '                        OSSafeReleaseNULL(fenceWakeSource);\n'
+            '                    }')
+    replace('    bool presentNotDue(const OriginalLegacySwapRequest *request)', '''    void stopFenceWake() {
+        auto *irq=fenceWakeSource;
+        if(!irq)return;
+        // Contract: the watch callback is the fixed non-sleeping fenceWakeCallback
+        // notification, run under the watch lock. Teardown takes that lock, so it
+        // returns only after the in-flight notification has drained and the
+        // callback/context are cleared. Callback ctx is this event source, never
+        // the display owner, so removeEventSource below drains owner actions
+        // before the owner is freed.
+        const bool detached=native_adreno_teardown_display_watch(irq);
+        auto *loop=getWorkLoop();
+        if(loop)loop->retain(); // Remove may drop the work loop's last reference.
+        irq->disable();
+        if(loop)loop->removeEventSource(irq);
+        if(detached){irq->release();if(loop)loop->release();}
+        else IOLog("opd2515: display teardown mismatch; detached source/workloop retained\\n");
+        // A refused teardown is not a successful drain. Both objects stay pinned
+        // on that fail-closed path; no spin loop or freed-owner access.
+        fenceWakeSource=nullptr;
+    }
+    bool presentNotDue(const OriginalLegacySwapRequest *request)''')
+    replace('        if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);\n'
+            '        if(fenceWakeSource){fenceWakeSource->disable();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceWakeSource);OSSafeReleaseNULL(fenceWakeSource);}',
+            '        stopFenceWake();')
+    replace('    void free() override {stopVsync();', '    void free() override {stopFenceWake();stopVsync();')
     replace('extern "C" __attribute__((weak)) unsigned native_legacy_refresh_hz', '''extern "C" {
 unsigned native_legacy_refresh_hz(void);
 bool opd2515_scanout_start(void);
@@ -390,11 +465,14 @@ bool opd2515_gpu_agx_up(void);
     void stopPanelIrq() {
         if(!panelIrq)return;
         opd2515_dpu_vblank_arm(false);
-        const bool drained=opd2515_dpu_vblank_teardown();
+        // Phase 1 clears the notify under the vblank IRQ lock, so the callback
+        // context (panelIrq) is no longer reachable even if the full ISR tail
+        // (inFlightIsr) has not drained within the bounded Phase 2 wait.
+        const bool tailDrained=opd2515_dpu_vblank_teardown();
         panelIrq->disable();
         if(auto *loop=getWorkLoop())loop->removeEventSource(panelIrq);
-        // An overdue ISR still owns the callback context. Never free it underneath that ISR.
-        if(drained)panelIrq->release();
+        if(!tailDrained)IOLog("opd2515: vblank ISR tail undrained; notify context safe to detach\\n");
+        panelIrq->release();
         panelIrq=nullptr;
     }
 ''', '    static void fenceWakeCallback')
@@ -1052,6 +1130,7 @@ def audit_driver_objects(objs):
 # already passed check_object() for arm64e general-regs-only & Mach-O invariants).
 UPSTREAM_EXEMPT = {'qbt_transport.o', 'FairPlayPager.o'}
 audit_targets = [
+    late,  # audit the exact stripped caller bytes that enter the archive
     OUT / 'LegacyDisplayProbe.o',
     OUT / 'Opd2515TouchProbe.o',
     OUT / 'Opd2515InputBridge.o',
@@ -1214,5 +1293,28 @@ for src in compiled_sources:
     original_bindings='fixed-collection-addresses',
     original_instructions_modified=False,
 ), indent=2) + '\n')
+# Warm builds do not regenerate the external display, its GPU bridge or the DPU
+# vblank helper. Publish this receipt only after the full compile, strip, audit
+# and archive succeeded, binding every input, loose object, force_load archive,
+# optional compatibility archive and the exact archive member manifest.
+display_watch_inputs = {
+    'Opd2515GpuProbe.cpp': sha(KITS / 'Opd2515GpuProbe.cpp'),
+    'LegacyDisplayProbe.cpp': sha(KITS / 'LegacyDisplayProbe.cpp'),
+    'Opd2515DisplayWatch.h': sha(KITS / 'Opd2515DisplayWatch.h'),
+    'Opd2515DpuProbe.cpp': sha(KITS / 'Opd2515DpuProbe.cpp'),
+    'Opd2515DisplayProto.h': sha(KITS / 'Opd2515DisplayProto.h'),
+}
+display_watch_objects = (late.name, 'LegacyDisplayProbe.o',
+                         'Opd2515GpuProbe.o', 'Opd2515DpuProbe.o')
+display_watch_archives = {archive.name: sha(archive)}
+compat_archive = OUT / 'libNativeLegacyDisplay.a'
+if compat_archive.is_file():
+    display_watch_archives[compat_archive.name] = sha(compat_archive)
+(KITS / 'display-watch-build.json').write_text(json.dumps(dict(
+    version=2, inputs=display_watch_inputs, recipe_sha256=sha(Path(__file__)),
+    objects={name: sha(OUT / name) for name in display_watch_objects},
+    archives=display_watch_archives,
+    archive_manifest={name: archive_manifest(OUT / name) for name in display_watch_archives},
+), sort_keys=True) + '\n')
 print(f'Built OPD2515 Wave 4+5 All-In-One ({BUILD}): {len(archive_objects)} objects, '
       f'{len(owned)} display owned, {len(aes_used)} AES, {len(xhci_used)} XHCI, {len(hid_bindings)} HID bindings')

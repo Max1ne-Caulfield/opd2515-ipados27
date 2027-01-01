@@ -56,6 +56,7 @@
 #include "IrisMedia.h"
 #include "VtKeep.h"
 #include "QcomIrisColor.h"
+#include "encoder_delivery.h"
 #include <pexpert/pexpert.h>
 
 using namespace vtwire;
@@ -607,9 +608,14 @@ struct Session {
     uint32_t encPriority = 0;
     int32_t encQualityMilli = -1;    // Quality (0..1000; -1 = unset)
     bool encDpbEnabled = false;      // true once DPBRequirements or AttachDPB/SetDPB seen (VCPRealtimeEncoder RTVC)
+    int32_t encDeliveryError = 0;    // sticky for this logical Session; recover by -enc/+enc, not esta
     bool encHasPendingSetDpb = false;
+    uint64_t encSetDpbGeneration = 0;
     vtwire::DpbState encDpb = {};
     vtwire::DpbState encPendingSetDpb = {};
+    // Only the encoder worker uses these transaction snapshots. Keep the two
+    // >512-byte states off the kernel stack; teardown joins the worker first.
+    vtwire::DpbState encDeliveryDpb = {}, encDeliveryPendingDpb = {};
 
     // The host's own requests to the guest (Dbuf, Demt) and the guest's replies to them.
     uint64_t nextHostRequest = 100;
@@ -790,9 +796,11 @@ bool parameterSets(Session *s, const ImageDescription &d) {
     s->colorXfer = 0;
     s->colorQuant = 0;
     s->colorChanged = false;
+    bool explicitRange = false;
     Atom ext;
     if (find(d.extensions, d.extensionsSize, cc("colr"), ext) && ext.size >= 10) {
         const bool isNclx = ext.size >= 11 && memcmp(ext.body, "nclx", 4) == 0;
+        explicitRange = isNclx;
         const bool isNclc = memcmp(ext.body, "nclc", 4) == 0;
         if (isNclx || isNclc) {
             const bool fullRange = isNclx && ((ext.body[10] & 0x80u) != 0u);
@@ -890,6 +898,16 @@ bool parameterSets(Session *s, const ImageDescription &d) {
         const uint8_t profile = ext.body[4];
         const uint8_t bitDepth = ext.body[6] >> 4;
         s->tenBit = (profile == 2 || bitDepth == 10);
+        // WebM VP Codec ISO BMFF v1: after the FullBox header, profile,
+        // level and packed depth/chroma/range come three CICP bytes. Preserve
+        // explicit colr metadata. nclc has no range bit; nclx does.
+        if (d.codec == cc("vp09") && ext.size >= 12 && ext.body[0] == 1 && be16(ext.body + 10) == 0) {
+            const auto ci = qcom_iris_cicp_to_v4l2(ext.body[7], ext.body[8], ext.body[9], (ext.body[6] & 1u) != 0);
+            if (!s->colorSpace) s->colorSpace = ci.colorspace;
+            if (!s->colorYcbcr) s->colorYcbcr = ci.ycbcr;
+            if (!s->colorXfer) s->colorXfer = ci.xfer;
+            if (!explicitRange) s->colorQuant = ci.quantization;
+        }
         s->nalLength = 0;
         return true;
     }
@@ -1926,13 +1944,19 @@ void teardown(Session *s);
 enum : uint32_t { IocEncoderCmd = 77, EncCmdStart = 0, EncCmdStop = 1, BufFlagKeyframe = 0x8 };
 constexpr uint32_t MaxGuestMessage = 16384;
 
-__attribute__((noinline)) void plistLeaf(AtomOut &a, uint32_t type, char kind, const void *data, uint32_t n) {
+__attribute__((noinline)) bool plistLeaf(AtomOut &a, uint32_t type, char kind, const void *data, uint32_t n,
+                                        int32_t *error = nullptr) {
     uint8_t *buffer = static_cast<uint8_t *>(IOMalloc(512));
-    if (!buffer) { a.leaf(type, nullptr, 0); return; }
+    if (!buffer) {
+        if (error && !*error) *error = encoder_delivery::AllocationError;
+        return false;
+    }
     const uint32_t size = tinyPlist(buffer, 512, kind, data, n);
     if (size) a.leaf(type, buffer, size);
-    else a.leaf(type, nullptr, 0);
     IOFree(buffer, 512);
+    const bool ok = size != 0 && a.ok();
+    if (!ok && error && !*error) *error = encoder_delivery::ParameterError;
+    return ok;
 }
 
 // A CMTime of a 'para' (value, timescale, flags, epoch; big endian) as CMTime's own memory (little endian).
@@ -2017,31 +2041,163 @@ __attribute__((noinline)) bool describeToGuest(Session *s, bool fullRange) {
 }
 
 // One entry of an atom dictionary whose value is a property list's string, boolean or data.
-void dictionaryLeaf(AtomOut &a, const char *key, uint32_t type, char kind, const void *data, uint32_t n) {
+bool dictionaryLeaf(AtomOut &a, const char *key, uint32_t type, char kind, const void *data, uint32_t n,
+                    int32_t *error = nullptr) {
     const uint32_t entry = a.begin(cc("keyv"));
     stringKey(a, key);
-    plistLeaf(a, type, kind, data, n);
+    const bool ok = plistLeaf(a, type, kind, data, n, error);
     a.end(entry);
+    if (!a.ok() && error && !*error) *error = encoder_delivery::ParameterError;
+    return ok && a.ok();
 }
 
 // Eemt: one coded frame (length-prefixed NAL units), or a frame dropped (data null).
-__attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint32_t size, bool key, int32_t error) {
+constexpr uint32_t EncodedErrorBytes = 192;
+static_assert(EncodedErrorBytes >= 48 + 24 + 20 + 20 + 32, "small Eemt error receipt fits reserve");
+
+void markEncoderDeliveryFailure(Session *s, int32_t error) {
+    IOLockLock(s->lock);
+    if (!s->encDeliveryError) s->encDeliveryError = error ? error : encoder_delivery::MalfunctionError;
+    IOLockUnlock(s->lock);
+}
+
+bool recordEncodeOutcome(Session *s, const encoder_delivery::Outcome &outcome) {
+    if (outcome.notice == encoder_delivery::Notice::Delivered) return false;
+    IOLockLock(s->lock);
+    encoder_delivery::recordNotice(s->encDeliveryError, outcome);
+    IOLockUnlock(s->lock);
+    failed(110, outcome.frameError ? outcome.frameError : encoder_delivery::MalfunctionError);
+    return true;
+}
+
+encoder_delivery::Outcome sendEemtFinal(Session *s, const uint8_t *message, uint32_t length, uint64_t request,
+                                        bool acceptedBefore, int32_t error) {
+    IOLockLock(s->lock);
+    if (s->stopping) {
+        s->awaitedRequest = 0;
+        IOLockUnlock(s->lock);
+        failed(83, int32_t(request));
+        return acceptedBefore ? encoder_delivery::unknown() : encoder_delivery::notSent(encoder_delivery::MalfunctionError);
+    }
+    s->awaitedRequest = request;
+    s->replied = false;
+    s->replyError = 0;
+    IOLockUnlock(s->lock);
+    vt_host_replies = vt_host_replies + 1;
+    const bool sent = s->client->send(s->client->transport, message, length);
+    bool replied = false;
+    int32_t replyError = 0;
+    IOLockLock(s->lock);
+    if (sent) {
+        AbsoluteTime deadline;
+        clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
+        while (!s->replied && !s->stopping)
+            if (IOLockSleepDeadline(s->lock, &s->replied, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
+        replied = s->replied;
+        replyError = s->replyError;
+    }
+    s->awaitedRequest = 0;
+    IOLockUnlock(s->lock);
+    const encoder_delivery::Outcome outcome =
+        encoder_delivery::finalResult(acceptedBefore || sent, replied, replyError);
+    if (outcome.notice == encoder_delivery::Notice::Delivered) {
+        if (!error) vt_host_frames_out = vt_host_frames_out + 1;
+    } else {
+        failed(83, int32_t(request));
+    }
+    return outcome;
+}
+
+// Error receipts carry no sample buffer: a fixed stack message means an
+// allocation failure in the large frame path cannot prevent this notification.
+encoder_delivery::Outcome emitEncodedError(Session *s, const Session::Frame &f, int32_t error) {
+    uint8_t message[EncodedErrorBytes];
+    const uint64_t request = __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED);
+    Writer w(message, sizeof message);
+    w.header(cc("Eemt"), FlagHostRequest, s->uuid, request);
+    w.s64(cc(",frm"), f.frame);
+    w.s32(cc(",err"), error);
+    w.u32(cc(",efl"), error ? 3 : 1);
+    w.uuid(cc(",uui"), f.uuid);
+    if (!w.ok()) {
+        failed(82, error);
+        return encoder_delivery::notSent(encoder_delivery::ParameterError);
+    }
+    return sendEemtFinal(s, message, w.size(), request, false, error);
+}
+
+encoder_delivery::Notice settlePayloadOutcome(Session *s, const Session::Frame &f, encoder_delivery::Outcome outcome) {
+    if (encoder_delivery::canSendErrorFallback(outcome.notice)) {
+        const int32_t fallbackError = outcome.frameError ? outcome.frameError : encoder_delivery::MalfunctionError;
+        const encoder_delivery::Outcome fallback = emitEncodedError(s, f, fallbackError);
+        if (fallback.notice == encoder_delivery::Notice::Delivered) return encoder_delivery::Notice::Delivered;
+        outcome = fallback;
+        // Keep the original per-frame cause even when its error receipt fails.
+        outcome.frameError = fallbackError;
+    }
+    recordEncodeOutcome(s, outcome);
+    return outcome.notice;
+}
+
+__attribute__((noinline)) encoder_delivery::Notice emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data,
+                                                               uint32_t size, bool key, int32_t error) {
+    IOLockLock(s->lock);
+    const bool sessionFailed = s->encDeliveryError != 0;
+    IOLockUnlock(s->lock);
+    if (sessionFailed) return encoder_delivery::Notice::Unknown;
+
+    if (!data) {
+        const encoder_delivery::Outcome outcome = emitEncodedError(s, f, error);
+        recordEncodeOutcome(s, outcome);
+        return outcome.notice;
+    }
+
     uint32_t dpbEntries = 0;
-    if (data) {
+    vtwire::DpbState &dpb = s->encDeliveryDpb;
+    bool hadPendingDpb = false;
+    uint64_t pendingDpbGeneration = 0;
+    vtwire::DpbState &pendingDpbSnapshot = s->encDeliveryPendingDpb;
+    {
         IOLockLock(s->lock);
-        const vtwire::DpbState *incoming = s->encHasPendingSetDpb ? &s->encPendingSetDpb : nullptr;
-        vtwire::advanceDpb(s->encDpb, incoming, key, f.nonRefFrame,
+        pendingDpbGeneration = s->encSetDpbGeneration;
+        hadPendingDpb = s->encHasPendingSetDpb;
+        if (hadPendingDpb) pendingDpbSnapshot = s->encPendingSetDpb;
+        dpb = s->encDpb;
+        const vtwire::DpbState *incoming = hadPendingDpb ? &pendingDpbSnapshot : nullptr;
+        vtwire::advanceDpb(dpb, incoming, key, f.nonRefFrame,
                            int64_t(be64(f.pts)), int32_t(be32(f.pts + 8)));
-        s->encHasPendingSetDpb = false;
-        dpbEntries = s->encDpb.count;
+        dpbEntries = dpb.count;
         IOLockUnlock(s->lock);
     }
-    const uint32_t capacity = size + 4096u + dpbEntries * 3072u;
+    const uint64_t capacity64 = uint64_t(size) + 4096u + uint64_t(dpbEntries) * 3072u;
+    if (capacity64 > UINT32_MAX) {
+        failed(82, int32_t(size));
+        return settlePayloadOutcome(s, f, encoder_delivery::notSent(encoder_delivery::ParameterError));
+    }
+    const uint32_t capacity = uint32_t(capacity64);
     uint8_t *sbuf = static_cast<uint8_t *>(IOMalloc(capacity));
     uint8_t *message = static_cast<uint8_t *>(IOMalloc(MaxGuestMessage));
-    if (!sbuf || !message) { if (sbuf) IOFree(sbuf, capacity); if (message) IOFree(message, MaxGuestMessage); return; }
+    auto commitDpb = [&]() {
+        IOLockLock(s->lock);
+        const bool pendingUnchanged = s->encSetDpbGeneration == pendingDpbGeneration;
+        if (hadPendingDpb && pendingUnchanged) s->encHasPendingSetDpb = false;
+        // Properties arriving while waiting for the guest ACK belong to the next frame.
+        dpb.maxEntries = s->encDpb.maxEntries;
+        s->encDpb = dpb;
+        IOLockUnlock(s->lock);
+    };
+    auto finish = [&](encoder_delivery::Outcome outcome) -> encoder_delivery::Notice {
+        if (sbuf) { IOFree(sbuf, capacity); sbuf = nullptr; }
+        if (message) { IOFree(message, MaxGuestMessage); message = nullptr; }
+        if (outcome.notice == encoder_delivery::Notice::Delivered) commitDpb();
+        return settlePayloadOutcome(s, f, outcome);
+    };
+    if (!sbuf || !message) {
+        failed(82, int32_t(size));
+        return finish(encoder_delivery::notSent(encoder_delivery::AllocationError));
+    }
     uint32_t sbufSize = 0;
-    if (data) {
+    {
         AtomOut a(sbuf, capacity);
         const uint32_t top = a.begin(cc("sbuf"));
         uint8_t pts[24], duration[24], timing[72] = {};
@@ -2063,7 +2219,14 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
         a.leaf(cc("vdim"), dimensions, 8);
         a.leaf(cc("codc"), &codec, 4);
         uint8_t *record = static_cast<uint8_t *>(IOMalloc(1024));
-        const uint32_t recordSize = record ? configurationRecord(s, record, 1024) : 0;
+        if (!record) return finish(encoder_delivery::notSent(encoder_delivery::AllocationError));
+        const uint32_t recordSize = configurationRecord(s, record, 1024);
+        if (!recordSize) {
+            IOFree(record, 1024);
+            return finish(encoder_delivery::notSent(encoder_delivery::ParameterError));
+        }
+        bool metadataOK = true;
+        int32_t metadataError = 0;
         const uint32_t extn = a.begin(cc("extn"));
         const uint32_t dict = a.begin(cc("dict"));
         const uint32_t entry = a.begin(cc("keyv"));
@@ -2071,16 +2234,16 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
         const uint32_t atoms = a.begin(cc("dict"));
         const uint32_t atomEntry = a.begin(cc("keyv"));
         stringKey(a, hevcSession(s) ? "hvcC" : "avcC");
-        plistLeaf(a, cc("datv"), 'd', record, recordSize);
+        metadataOK &= plistLeaf(a, cc("datv"), 'd', record, recordSize, &metadataError);
         if (record) IOFree(record, 1024);
         a.end(atomEntry);
         a.end(atoms);
         a.end(entry);
         for (unsigned i = 0; i < 3; ++i)
-            if (const char *name = colourName(s, i)) dictionaryLeaf(a, ColourKeys[i], cc("strk"), 's', name, uint32_t(strlen(name)));
-        if (fullRangeFormat(f.view.format)) dictionaryLeaf(a, "FullRangeVideo", cc("bulv"), 'b', nullptr, 1);
-        if (s->encDisplaySet) dictionaryLeaf(a, "MasteringDisplayColorVolume", cc("datv"), 'd', s->encDisplay, sizeof s->encDisplay);
-        if (s->encLightSet) dictionaryLeaf(a, "ContentLightLevelInfo", cc("datv"), 'd', s->encLight, sizeof s->encLight);
+            if (const char *name = colourName(s, i)) metadataOK &= dictionaryLeaf(a, ColourKeys[i], cc("strk"), 's', name, uint32_t(strlen(name)), &metadataError);
+        if (fullRangeFormat(f.view.format)) metadataOK &= dictionaryLeaf(a, "FullRangeVideo", cc("bulv"), 'b', nullptr, 1, &metadataError);
+        if (s->encDisplaySet) metadataOK &= dictionaryLeaf(a, "MasteringDisplayColorVolume", cc("datv"), 'd', s->encDisplay, sizeof s->encDisplay, &metadataError);
+        if (s->encLightSet) metadataOK &= dictionaryLeaf(a, "ContentLightLevelInfo", cc("datv"), 'd', s->encLight, sizeof s->encLight, &metadataError);
         a.end(dict);
         a.end(extn);
         a.end(fdsc);
@@ -2088,21 +2251,33 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
         const uint32_t array = a.begin(cc("aray"));
         // A sync sample has no NotSync at all (WebRTC and others test for the key, not its value).
         const uint32_t attachments = a.begin(cc("dict"));
-        if (!key) dictionaryLeaf(a, "NotSync", cc("bulv"), 'b', nullptr, 1);
-        dictionaryLeaf(a, "DependsOnOthers", cc("bulv"), 'b', nullptr, key ? 0 : 1);
-        appendDpbAttachment(a, s->encDpb, s->width, s->height);
+        if (!key) metadataOK &= dictionaryLeaf(a, "NotSync", cc("bulv"), 'b', nullptr, 1, &metadataError);
+        metadataOK &= dictionaryLeaf(a, "DependsOnOthers", cc("bulv"), 'b', nullptr, key ? 0 : 1, &metadataError);
+        appendDpbAttachment(a, dpb, s->width, s->height);
         a.end(attachments);
         a.end(array);
         a.end(sary);
         a.end(top);
-        if (!a.ok()) { failed(82, int32_t(size)); error = -12902; }
-        else sbufSize = a.size();
+        if (!metadataOK || !a.ok()) {
+            failed(82, int32_t(size));
+            return finish(encoder_delivery::notSent(metadataError ? metadataError : encoder_delivery::ParameterError));
+        }
+        sbufSize = a.size();
     }
     // The head parameters, then the sample buffer in pieces of what fits a message.
     const uint64_t request = __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED);
     uint32_t sent = 0;
     bool first = true;
+    bool accepted = false;
     for (;;) {
+        IOLockLock(s->lock);
+        const bool stopping = s->stopping;
+        IOLockUnlock(s->lock);
+        if (stopping) {
+            const encoder_delivery::Outcome outcome =
+                accepted ? encoder_delivery::unknown() : encoder_delivery::notSent(encoder_delivery::MalfunctionError);
+            return finish(outcome);
+        }
         Writer w(message, MaxGuestMessage);
         const uint32_t room = first ? MaxGuestMessage - 48 - 24 - 20 - 20 - 32 - 16 : MaxGuestMessage - 48 - 16;
         const uint32_t chunk = sbufSize - sent < room ? sbufSize - sent : room;
@@ -2115,52 +2290,45 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
             w.uuid(cc(",uui"), f.uuid);
         }
         if (chunk) {
+            if (uint64_t(w.size()) + 16u + chunk > MaxGuestMessage) {
+                failed(82, int32_t(size));
+                const encoder_delivery::Outcome outcome =
+                    accepted ? encoder_delivery::unknown() : encoder_delivery::notSent(encoder_delivery::ParameterError);
+                return finish(outcome);
+            }
             uint8_t prefix[16];
             put32(prefix, 16 + chunk);
             put32(prefix + 4, cc("para"));
             put32(prefix + 8, cc(",sbf"));
             put32(prefix + 12, cc("=sbf"));
-            if (w.size() + 16 + chunk <= MaxGuestMessage) {
-                memcpy(message + w.size(), prefix, 16);
-                memcpy(message + w.size() + 16, sbuf + sent, chunk);
-            }
+            memcpy(message + w.size(), prefix, 16);
+            memcpy(message + w.size() + 16, sbuf + sent, chunk);
         }
         const uint32_t length = w.size() + (chunk ? 16 + chunk : 0);
+        if (!w.ok()) {
+            const encoder_delivery::Outcome outcome =
+                accepted ? encoder_delivery::unknown() : encoder_delivery::notSent(encoder_delivery::ParameterError);
+            return finish(outcome);
+        }
         sent += chunk;
         first = false;
         if (last) {
             // The final piece is the host's request: sent and waited for as one.
-            IOLockLock(s->lock);
-            s->awaitedRequest = request;
-            s->replied = false;
-            IOLockUnlock(s->lock);
-            vt_host_replies = vt_host_replies + 1;
-            const bool queued = s->client->send(s->client->transport, message, length);
-            bool replied = false;
-            IOLockLock(s->lock);
-            if (queued) {
-                AbsoluteTime deadline;
-                clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
-                while (!s->replied && !s->stopping)
-                    if (IOLockSleepDeadline(s->lock, &s->replied, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
-                replied = s->replied;
-            }
-            s->awaitedRequest = 0;
-            IOLockUnlock(s->lock);
-            if (replied && !error) vt_host_frames_out = vt_host_frames_out + 1;
-            if (!replied) failed(83, int32_t(request));
-            break;
+            const encoder_delivery::Outcome outcome =
+                sendEemtFinal(s, message, length, request, accepted, error);
+            return finish(outcome);
         }
         vt_host_replies = vt_host_replies + 1;
         if (!s->client->send(s->client->transport, message, length)) {
-            // Never stream trailing chunks after a dropped piece: abort cleanly instead of
-            // stalling 2s for a corrupted frame reply.
+            // Never stream trailing chunks after a dropped piece: abort cleanly and
+            // report Unknown because an accepted prefix may already have reached the guest.
             failed(83, int32_t(request));
-            break;
+            const encoder_delivery::Outcome outcome =
+                accepted ? encoder_delivery::unknown() : encoder_delivery::notSent(encoder_delivery::MalfunctionError);
+            return finish(outcome);
         }
+        accepted = true;
     }
-    IOFree(sbuf, capacity);
-    IOFree(message, MaxGuestMessage);
 }
 
 int setEncControl(Session *s, uint32_t cid, uint32_t value) {
@@ -2385,8 +2553,66 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
     }
 }
 
-// The oldest frame not yet fed, into a free OUTPUT buffer as tightly packed NV12 or P010, whose layout x420 has (the lock held, released for the copy).
+// The oldest frame not yet fed, into a free OUTPUT buffer. The source geometry is
+// checked before any read; output padding is initialized without recopying active pixels.
+struct EncoderLayout {
+    uint32_t row, outputRow, uvRows, uvScanlines, need;
+    bool widen;
+};
+
+bool encoderLayout(const Session *s, const SurfaceView &v, uint32_t capacity, EncoderLayout &layout) {
+    const bool ten = v.format == qcom_iris_apple_pixel_format(true, false) || v.format == qcom_iris_apple_pixel_format(true, true);
+    const bool eight = v.format == qcom_iris_apple_pixel_format(false, false) || v.format == qcom_iris_apple_pixel_format(false, true);
+    const bool widen = s->encTenBit && eight;
+    if ((!ten && !eight) || (ten != s->encTenBit && !widen) || v.planes != 2 || !v.base || !v.size ||
+        v.size - 1 > UINT64_MAX - v.base || !s->width || !s->height || (s->width & 1) || (s->height & 1)) return false;
+    const uint64_t row = uint64_t(s->width) * (ten ? 2u : 1u);
+    const uint64_t outputRow = uint64_t(s->width) * (s->encTenBit ? 2u : 1u);
+    if (row > UINT32_MAX || outputRow > s->encStride || s->encScanline < s->height) return false;
+    const uint32_t uvRows = s->height / 2;
+    const uint32_t uvScanlines = (uvRows + 15u) & ~15u;
+    const uint64_t scanlines = uint64_t(s->encScanline) + uvScanlines;
+    // Bound before multiplying as well as before page rounding: even uint64_t
+    // can wrap for arbitrary 32-bit stride/scanline metadata.
+    if (scanlines > (UINT32_MAX - 4095u) / s->encStride) return false;
+    const uint64_t bytes = uint64_t(s->encStride) * scanlines;
+    const uint32_t need = uint32_t((bytes + 4095u) & ~uint64_t(4095u));
+    if (need > capacity) return false;
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto &p = v.plane[i];
+        const uint32_t rows = i ? uvRows : s->height;
+        if (p.height < rows || p.bytesPerRow < row || p.offset > v.size || row > v.size - p.offset) return false;
+        if (rows > 1 && p.bytesPerRow > (v.size - p.offset - row) / (rows - 1)) return false;
+    }
+    layout = {uint32_t(row), uint32_t(outputRow), uvRows, uvScanlines, need, widen};
+    return true;
+}
+
+bool copyEncoderSurface(const Session *s, const SurfaceView &v, const uint8_t *source, Mapped &out, EncoderLayout &layout) {
+    if (!source || !out.bytes || !encoderLayout(s, v, out.length, layout)) return false;
+    const uint64_t stride = s->encStride;
+    uint64_t offset = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t rows = i ? layout.uvRows : s->height;
+        const uint32_t scanlines = i ? layout.uvScanlines : s->encScanline;
+        for (uint32_t y = 0; y < rows; ++y) {
+            uint8_t *to = out.bytes + offset + uint64_t(y) * stride;
+            const uint8_t *from = source + v.plane[i].offset + uint64_t(y) * v.plane[i].bytesPerRow;
+            if (layout.widen) qcom_iris_widen_samples(to, from, layout.row); else memcpy(to, from, layout.row);
+            memset(to + layout.outputRow, 0, stride - layout.outputRow);
+        }
+        memset(out.bytes + offset + uint64_t(rows) * stride, 0, uint64_t(scanlines - rows) * stride);
+        offset += uint64_t(scanlines) * stride;
+    }
+    memset(out.bytes + offset, 0, layout.need - offset);
+    return true;
+}
+
+void retireFrame(Session *s, Session::Frame *f);
+
+// Called with the session lock held; return with it held, including failed copies/queues.
 bool feedFrame(Session *s) {
+    if (s->encDeliveryError) return false;
     unsigned index = OutputBuffers;
     for (unsigned i = 0; i < OutputBuffers; ++i) if (!s->output[i].queued) { index = i; break; }
     if (index == OutputBuffers) return false;
@@ -2411,25 +2637,16 @@ bool feedFrame(Session *s) {
         if (s->spsSize) forceKey = true;
     }
     Mapped &out = s->output[index];
-    const bool ten = view.format == qcom_iris_apple_pixel_format(true, false) || view.format == qcom_iris_apple_pixel_format(true, true);
-    // 8 bits to a Main 10 stream: the guest had not taken in yet that the encoder wants others now (settleEncoder's Epba).
-    const bool widen = s->encTenBit && (view.format == qcom_iris_apple_pixel_format(false, false) || view.format == qcom_iris_apple_pixel_format(false, true));
-    const uint32_t w = s->encTenBit && !widen ? s->width * 2 : s->width, h = s->height;   // a line's bytes, the surface's
-    const uint32_t stride = s->encStride, scanline = s->encScanline;
-    const uint32_t uvScanlines = (((h + 1u) >> 1) + 15u) & ~15u;
-    const uint32_t need = (stride * scanline + stride * uvScanlines + 4095u) & ~4095u;
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);
-    IOMemoryMap *map = memory && memory->prepare() == kIOReturnSuccess ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
+    EncoderLayout layout{};
+    const bool layoutOK = encoderLayout(s, view, out.length, layout);
+    IOMemoryDescriptor *memory = layoutOK ? IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task) : nullptr;
+    const bool prepared = memory && memory->prepare() == kIOReturnSuccess;
+    IOMemoryMap *map = prepared ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
     const uint8_t *surface = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
-    if (surface && need <= out.length && (ten == s->encTenBit || widen) && view.plane[0].bytesPerRow >= w && view.plane[1].bytesPerRow >= w) {
-        const auto line = [w, widen](uint8_t *to, const uint8_t *from) {
-            if (widen) qcom_iris_widen_samples(to, from, w); else memcpy(to, from, w);
-        };
-        for (uint32_t y = 0; y < h && y < view.plane[0].height; ++y)
-            line(out.bytes + uint64_t(y) * stride, surface + view.plane[0].offset + y * view.plane[0].bytesPerRow);
-        for (uint32_t y = 0; y < h / 2 && y < view.plane[1].height; ++y)
-            line(out.bytes + uint64_t(stride) * scanline + uint64_t(y) * stride, surface + view.plane[1].offset + y * view.plane[1].bytesPerRow);
+    const bool copied = copyEncoderSurface(s, view, surface, out, layout);
+    if (copied) {
         if (s->encTenBit) {
+            const bool widen = layout.widen;
             if (widen) vt_host_widened_frames = vt_host_widened_frames + 1;
             else vt_host_ten_bit_frames = vt_host_ten_bit_frames + 1;
             if (!s->encTookLogged[widen])
@@ -2438,18 +2655,32 @@ bool feedFrame(Session *s) {
             s->encTookLogged[widen] = true;
         }
     } else {
-        failed(84, int32_t(need));
+        failed(84, -12902);
     }
     OSSafeReleaseNULL(map);
-    if (memory) { memory->complete(); memory->release(); }
-    if (forceKey) (void)setEncControl(s, CidForceKeyFrame, 1);
-    V4l2Buffer b = {};
-    b.index = index; b.type = TypeOutputMplane;
-    b.sec = frame;
-    b.plane.bytesused = need;
-    const int r = queueBuffer(s, b, out);
+    if (memory) { if (prepared) memory->complete(); memory->release(); }
+    int r = -12902;
+    if (copied) {
+        if (forceKey) (void)setEncControl(s, CidForceKeyFrame, 1);
+        V4l2Buffer b = {};
+        b.index = index; b.type = TypeOutputMplane;
+        b.sec = frame;
+        b.plane.bytesused = layout.need;
+        r = queueBuffer(s, b, out);
+        if (r) failed(85, r);
+    }
     IOLockLock(s->lock);
-    if (r) { failed(85, r); out.queued = false; }
+    if (r) {
+        // IrisMedia -> IrisSession -> IrisCore returns a queue error before HFI's
+        // write-index publication; that path cannot produce a capture completion.
+        // Return this frame exactly once instead of leaving a fed ghost in the ring.
+        // emitEncoded records any notification failure separately from retirement.
+        out.queued = false;
+        IOLockUnlock(s->lock);
+        emitEncoded(s, *f, nullptr, 0, false, copied ? -12911 : -12902);
+        retireFrame(s, f);
+        IOLockLock(s->lock);
+    }
     return true;
 }
 
@@ -2475,6 +2706,18 @@ uint32_t lengthSei(uint32_t type, const uint8_t *payload, uint32_t size, uint8_t
     return n ? 4 + n : 0;
 }
 
+// One frame error receipt and retirement, for an already-known frame ID.
+bool failEncodedFrame(Session *s, int64_t frame, int32_t error) {
+    if (frame == INT64_MIN) return false;
+    IOLockLock(s->lock);
+    Session::Frame *f = findFrame(s, frame);
+    IOLockUnlock(s->lock);
+    if (!f) return false;
+    emitEncoded(s, *f, nullptr, 0, false, error);
+    retireFrame(s, f);
+    return true;
+}
+
 // A coded CAPTURE buffer: its parameter sets kept, its picture handed over.
 __attribute__((noinline)) void handleCoded(Session *s, unsigned index, uint32_t bytesused, uint32_t flags, int64_t frame) {
     /* VPU writes coded bitstream via non-coherent DMA: invalidate CPU cache lines before reading! */
@@ -2482,9 +2725,12 @@ __attribute__((noinline)) void handleCoded(Session *s, unsigned index, uint32_t 
         s->capture[index].buffer->performOperation(kIOMemoryIncoherentIOFlush, 0, bytesused);
     }
     const uint8_t *p = s->capture[index].bytes, *end = p + bytesused;
-    const uint32_t capacity = bytesused + 64 + SeiBytes + vtwire::kFillerNalTotalBytes;
-    uint8_t *avcc = static_cast<uint8_t *>(IOMalloc(capacity));
-    if (!avcc) return;
+    const uint64_t capacity64 = uint64_t(bytesused) + 64 + SeiBytes + vtwire::kFillerNalTotalBytes;
+    const uint32_t capacity = capacity64 <= UINT32_MAX ? uint32_t(capacity64) : 0;
+    uint8_t *avcc = capacity ? static_cast<uint8_t *>(IOMalloc(capacity)) : nullptr;
+    if (!avcc) failed(111, int32_t(bytesused));
+    // Still inspect parameter sets/non-picture completions on OOM. A timestamp
+    // alone does not prove this buffer contains the pending frame's picture.
     uint32_t avccSize = 0;
     bool picture = false, key = flags & BufFlagKeyframe, messages = false;
     const bool hevc = hevcSession(s);
@@ -2516,7 +2762,8 @@ __attribute__((noinline)) void handleCoded(Session *s, unsigned index, uint32_t 
         if (hevc ? (type == 35) : (type == 9)) continue;   // access unit delimiters
         const bool vcl = hevc ? type < 32 : (type >= 1 && type <= 5);
         if (vcl) { picture = true; if (hevc ? (type >= 16 && type <= 21) : type == 5) key = true; }
-        if (avccSize + 4u + n > capacity - SeiBytes - vtwire::kFillerNalTotalBytes) break;
+        if (!avcc) continue;
+        if (uint64_t(avccSize) + 4u + n > capacity - SeiBytes - vtwire::kFillerNalTotalBytes) break;
         // A key frame's HDR10 messages stand before its first slice (H.265 7.4.2.4.4).
         if (vcl && key && hevc && !messages && s->encHdrInStream) {
             messages = true;
@@ -2530,15 +2777,22 @@ __attribute__((noinline)) void handleCoded(Session *s, unsigned index, uint32_t 
     }
     IOLockLock(s->lock);
     Session::Frame *f = picture ? findFrame(s, frame) : nullptr;
+    const bool sessionFailed = s->encDeliveryError != 0;
     IOLockUnlock(s->lock);
     if (picture && !f) failed(86, int32_t(frame));
     if (f) {
-        if (!s->describedToGuest) s->describedToGuest = describeToGuest(s, fullRangeFormat(f->view.format));
-        if (avccSize > 0u) avccSize = vtwire::appendFillerNal(avcc, avccSize, capacity, hevc);
-        emitEncoded(s, *f, avcc, avccSize, key, 0);
+        if (!sessionFailed) {
+            if (!avcc) {
+                emitEncoded(s, *f, nullptr, 0, false, encoder_delivery::AllocationError);
+            } else {
+                if (!s->describedToGuest) s->describedToGuest = describeToGuest(s, fullRangeFormat(f->view.format));
+                if (avccSize > 0u) avccSize = vtwire::appendFillerNal(avcc, avccSize, capacity, hevc);
+                emitEncoded(s, *f, avcc, avccSize, key, 0);
+            }
+        }
         retireFrame(s, f);
     }
-    IOFree(avcc, capacity);
+    if (avcc) IOFree(avcc, capacity);
 }
 
 int encoderCommand(Session *s, uint32_t command) {
@@ -2547,48 +2801,68 @@ int encoderCommand(Session *s, uint32_t command) {
 }
 
 // ecfr's answer, once every frame given is handed over: a codec that keeps frames back is drained; at the deadline the frames
-// still out are handed over dropped. The lock held.
+// still out are handed over dropped (or the session's sticky delivery error is answered). The lock held.
 void answerEncodeFinish(Session *s) {
     if (!s->finishWanted) return;
     bool fedAll = true;
     for (unsigned i = s->frameTail; i != s->frameHead; ++i) if (!s->frames[i % 64].fed) fedAll = false;
     const bool pending = s->frameTail != s->frameHead;
-    if (pending && fedAll && !s->draining && mach_absolute_time() < s->finishDeadline) {
-        s->draining = true;
-        IOLockUnlock(s->lock);
-        const int r = encoderCommand(s, EncCmdStop);
-        IOLockLock(s->lock);
-        if (r) { failed(87, r); s->draining = false; }
-        return;
+    if (!s->encDeliveryError) {
+        if (pending && fedAll && !s->draining && mach_absolute_time() < s->finishDeadline) {
+            s->draining = true;
+            IOLockUnlock(s->lock);
+            const int r = encoderCommand(s, EncCmdStop);
+            IOLockLock(s->lock);
+            if (r) { failed(87, r); s->draining = false; }
+            return;
+        }
+        if (pending && mach_absolute_time() < s->finishDeadline) return;
     }
-    if (pending && mach_absolute_time() < s->finishDeadline) return;
     while (s->frameTail != s->frameHead) {
         Session::Frame f = s->frames[s->frameTail % 64];
         ++s->frameTail;
         if (f.frame == INT64_MIN) continue;
+        const bool healthy = s->encDeliveryError == 0;
         IOLockUnlock(s->lock);
-        emitEncoded(s, f, nullptr, 0, false, -12911);
+        if (healthy) emitEncoded(s, f, nullptr, 0, false, encoder_delivery::MalfunctionError);
         IOLockLock(s->lock);
     }
     Header h;
     h.type = cc("ecfr");
     memcpy(h.uuid, s->uuid, 16);
     h.request = s->finishRequest;
+    const int32_t error = s->encDeliveryError;
+    if (error) s->draining = false;
     s->finishWanted = false;
     IOLockUnlock(s->lock);
-    replyStatus(s->client, h, 0);
+    replyStatus(s->client, h, error);
     IOLockLock(s->lock);
 }
 
 void endEncodeDrain(Session *s) {
     IOLockLock(s->lock);
-    const bool draining = s->draining;
+    const bool draining = s->draining && !s->encDeliveryError && !s->stopping;
     s->draining = false;
     IOLockUnlock(s->lock);
     if (draining) {
         const int r = encoderCommand(s, EncCmdStart);
         if (r) failed(88, r);
     }
+}
+
+// A CAPTURE buffer left the device. ERROR is a recoverable buffer completion: if it
+// names a frame still in the ring, report that frame once and retire it, then reuse
+// the capture buffer; the normal stream is not torn down.
+__attribute__((noinline)) void handleEncoderCapture(Session *s, const Event &e) {
+    s->capture[e.index].queued = false;
+    if (e.flags & BufFlagError) {
+        if (!failEncodedFrame(s, e.sec, encoder_delivery::MalfunctionError))
+            trace("vt %u encoder capture error, no frame %lld", s->v4l2, (long long)e.sec);
+    } else if (e.bytesused) {
+        handleCoded(s, e.index, e.bytesused, e.flags, e.sec);
+    }
+    if (e.flags & BufFlagLast) endEncodeDrain(s);
+    requeueCapture(s, e.index);
 }
 
 void encoderWorkerMain(void *argument, wait_result_t) {
@@ -2611,13 +2885,11 @@ void encoderWorkerMain(void *argument, wait_result_t) {
             s->output[e.index].queued = false;
             IOLockUnlock(s->lock);
         } else if (e.kind == MediaEvtDqbuf && e.type == TypeCaptureMplane && e.index < s->captureCount) {
-            s->capture[e.index].queued = false;
-            if (e.bytesused && !(e.flags & BufFlagError)) handleCoded(s, e.index, e.bytesused, e.flags, e.sec);
-            if (e.flags & BufFlagLast) endEncodeDrain(s);
-            requeueCapture(s, e.index);
+            handleEncoderCapture(s, e);
         } else if (e.kind == MediaEvtEvent && e.type == EventEos) {
             endEncodeDrain(s);
         } else if (e.kind == MediaEvtError) {
+            markEncoderDeliveryFailure(s, encoder_delivery::MalfunctionError);
             failed(89, 0);
         }
     }
@@ -2647,9 +2919,27 @@ __attribute__((noinline)) void encoderPixelBufferAttributes(Session *s) {
     IOFree(buffer, 512);
 }
 
+// Reopening must not erase frames accepted by this logical guest session.
+// Sticky failure lasts until the guest invalidates and creates a new Session.
+int encoderReopenError(Session *s) {
+    IOLockLock(s->lock);
+    if (!s->encDeliveryError) {
+        for (unsigned i = s->frameTail; i != s->frameHead; ++i)
+            if (s->frames[i % 64].frame != INT64_MIN) {
+                s->encDeliveryError = encoder_delivery::InvalidSessionError;
+                break;
+            }
+    }
+    const int32_t error = s->encDeliveryError;
+    IOLockUnlock(s->lock);
+    return error;
+}
+
 // The encoder's iris media session, both queues streaming, with the properties known so far.
 int openEncoder(Session *s, uint32_t width, uint32_t height, bool tenBit) {
+    if (const int error = encoderReopenError(s)) return error;
     teardown(s);
+    if (const int error = encoderReopenError(s)) return error;
     s->width = width;
     s->height = height;
     s->encTenBit = tenBit;
@@ -2762,9 +3052,21 @@ int settleEncoder(Session *s) {
     return encoderDepthMoved(s->outputStreaming, s->frameHead, s->encTenBit, wanted) ? openEncoderAtDepth(s, s->width, s->height) : 0;
 }
 
+// Encoder frame ring admission, under the session lock. A delivery-failed
+// session rejects new frames with its sticky error so the ring cannot grow.
+int admitEncodeFrame(Session *s) {
+    if (s->encDeliveryError) return s->encDeliveryError;
+    if (s->frameHead - s->frameTail >= 64) { failed(98, 0); return encoder_delivery::MalfunctionError; }
+    return 0;
+}
+
 // efrm: the frame's IOSurface looked up on the guest's thread, the copy left to the worker.
 int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount) {
     if (!encoderOffered()) return -12903;
+    IOLockLock(s->lock);
+    const int32_t deliveryError = s->encDeliveryError;
+    IOLockUnlock(s->lock);
+    if (deliveryError) return deliveryError;
     if (const int r = settleEncoder(s)) return r;
     int64_t frame = 0;
     Param pts, duration, uuid, fpr;
@@ -2793,6 +3095,7 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
                 } else if (!strcmp(key, "SetDPB")) {
                     IOLockLock(s->lock);
                     if (vtwire::parseDpbDict(bp, valIdx, s->encPendingSetDpb)) {
+                        ++s->encSetDpbGeneration;
                         s->encHasPendingSetDpb = true;
                         s->encDpbEnabled = true;
                         hasSetDpb = true;
@@ -2821,8 +3124,12 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     }
     IOLockUnlock(s->surfaceLock);
     if (!surface) { failed(97, int32_t(surfaces[0])); return -12902; }
+    EncoderLayout layout{};
+    // Validate session layout and publish the frame under the same lock.
+    // The worker validates again against the actual OUTPUT capacity before copying.
     IOLockLock(s->lock);
-    if (s->frameHead - s->frameTail >= 64) { IOLockUnlock(s->lock); failed(98, 0); return -12911; }
+    if (!encoderLayout(s, view, UINT32_MAX, layout)) { IOLockUnlock(s->lock); return -12902; }
+    if (const int r = admitEncodeFrame(s)) { IOLockUnlock(s->lock); return r; }
     Session::Frame &f = s->frames[s->frameHead++ % 64];
     f.frame = frame;
     memcpy(f.uuid, uuid.value, 16);
@@ -2865,6 +3172,20 @@ void closeDevice(Session *s) {
     s->captureCount = 0;
 }
 
+// Frames still in the encoder ring when the session is torn down never received
+// a receipt: mark the session failed instead of pretending they were delivered.
+void noteEncoderTeardown(Session *s) {
+    if (!s->encoder) return;
+    unsigned pending = 0;
+    IOLockLock(s->lock);
+    for (unsigned i = s->frameTail; i != s->frameHead; ++i)
+        if (s->frames[i % 64].frame != INT64_MIN) ++pending;
+    IOLockUnlock(s->lock);
+    if (!pending) return;
+    markEncoderDeliveryFailure(s, encoder_delivery::InvalidSessionError);
+    failed(113, int32_t(pending));
+}
+
 void teardown(Session *s) {
     if (s->workerRunning) {
         IOLockLock(s->lock);
@@ -2897,6 +3218,7 @@ void teardown(Session *s) {
     s->minStepUs = INT64_MAX;
     s->steps = 0;
     s->skipLogged = false;
+    noteEncoderTeardown(s);
     s->frameHead = s->frameTail = 0;
     s->finishWanted = s->draining = false;
     if (s->surfaces || s->lockResultBuf) {
@@ -3522,6 +3844,24 @@ int refuseFrame(Session *s, int64_t frame, int32_t error) {
     return error;
 }
 
+// Validate every length prefix before allocating or publishing any part of a frame.
+// The shared send buffer is checked again during conversion, not assumed immutable.
+bool annexBBytes(const uint8_t *sample, uint32_t size, uint32_t lengthBytes, uint32_t &bytes) {
+    if (!sample || !size || lengthBytes < 1 || lengthBytes > 4) return false;
+    uint64_t total = 0;
+    for (uint32_t at = 0; at < size;) {
+        if (size - at < lengthBytes) return false;
+        uint32_t length = 0;
+        for (uint32_t i = 0; i < lengthBytes; ++i) length = length << 8 | sample[at++];
+        if (!length || length > size - at) return false;
+        total += uint64_t(4) + length;
+        if (total > UINT32_MAX) return false;
+        at += length;
+    }
+    bytes = uint32_t(total);
+    return true;
+}
+
 int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     IOLockLock(s->lock);   // the worker's idle close reads them
     s->lastInputAt = mach_absolute_time();
@@ -3570,33 +3910,44 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
         s->resync = false;
     }
     if (!s->outputStreaming) return refuseFrame(s, frame, -12902);
-    const uint32_t capacity = sdat.size + (s->nalLength < 4 ? sdat.size : 0) + (s->parametersSent ? 0 : s->parameterSetsSize) + 64;
+    const bool raw = rawBitstreamSession(s);
+    uint32_t pictureBytes = sdat.size;
+    if ((raw && !pictureBytes) || (!raw && !annexBBytes(sdat.body, sdat.size, s->nalLength, pictureBytes))) {
+        failed(7, int32_t(sdat.size));
+        return refuseFrame(s, frame, -12902);
+    }
+    if (!pictureFits(pictureBytes, s->parameterSetsSize, s->inputBytes)) {
+        vt_host_frames_too_large = vt_host_frames_too_large + 1;
+        failed(107, int32_t(pictureBytes));
+        return refuseFrame(s, frame, -12911);
+    }
+    const uint32_t prefix = configurationBefore(s->parametersSent, s->codec, sdat.body, sdat.size, s->parameterSetsSize);
+    // prefix <= parameterSetsSize, and the sum was checked above in 64 bits.
+    const uint32_t capacity = prefix + pictureBytes;
     uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
     if (!bytes) return refuseFrame(s, frame, -12904);
     const uint8_t start[4] = {0, 0, 0, 1};
-    const bool parametersSent = s->parametersSent;
-    const uint32_t prefix = configurationBefore(s->parametersSent, s->codec, sdat.body, sdat.size, s->parameterSetsSize);
     if (prefix) memcpy(bytes, s->parameterSets, prefix);
     uint32_t at = prefix;
-    s->parametersSent = true;
     const uint8_t *p = sdat.body, *end = sdat.body + sdat.size;
     // The temporal layer of the frame's first VCL NAL unit (HEVC types 0-31; nuh_temporal_id_plus1 the low 3 bits of byte 2).
     uint8_t tid = 0;
-    if (rawBitstreamSession(s)) {
-        /* AV1 (OBU) and VP9 (uncompressed/compressed frame) are passed verbatim without Annex B start codes! */
-        if (at + sdat.size <= capacity) {
-            memcpy(bytes + at, sdat.body, sdat.size);
-            at += sdat.size;
-        } else {
-            failed(7, int32_t(sdat.size));
-        }
+    bool valid = true;
+    if (raw) {
+        /* AV1 (OBU) and VP9 frames are passed verbatim, without Annex B start codes. */
+        memcpy(bytes + at, sdat.body, sdat.size);
+        at += sdat.size;
     } else {
         bool vcl = !hevcSession(s);
-        while (uint32_t(end - p) > s->nalLength) {
+        while (p < end) {
+            if (uint32_t(end - p) < s->nalLength) { valid = false; break; }
             uint32_t length = 0;
             for (uint32_t i = 0; i < s->nalLength; ++i) length = length << 8 | p[i];
             p += s->nalLength;
-            if (length > uint32_t(end - p) || at + 4 + length > capacity) { failed(7, int32_t(length)); break; }
+            if (!length || length > uint32_t(end - p) || at > capacity || capacity - at < 4 || length > capacity - at - 4) {
+                valid = false;
+                break;
+            }
             if (!vcl && length >= 2 && ((p[0] >> 1) & 0x3f) < 32) { vcl = true; tid = (p[1] & 7) ? uint8_t((p[1] & 7) - 1) : 0; }
             memcpy(bytes + at, start, 4);
             memcpy(bytes + at + 4, p, length);
@@ -3604,13 +3955,10 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
             p += length;
         }
     }
-    if (!pictureFits(at - prefix, s->parameterSetsSize, s->inputBytes)) {
-        // Cut, it would come out damaged with nobody told. The parameter sets go with the next frame then.
-        vt_host_frames_too_large = vt_host_frames_too_large + 1;
-        failed(107, int32_t(at));
-        s->parametersSent = parametersSent;
+    if (!valid || at != capacity) {
+        failed(7, int32_t(sdat.size));
         IOFree(bytes, capacity);
-        return refuseFrame(s, frame, -12911);
+        return refuseFrame(s, frame, -12902);
     }
     IOLockLock(s->lock);
     const int64_t ptsUs = presentationUs(sbuf);
@@ -3661,6 +4009,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
             clearReplay(s);
         }
     }
+    s->parametersSent = true;   // commit only with a queued frame, not a rejected or shed one
     s->inputs[s->inputHead++ % MaxInputs] = {frame, bytes, at, capacity, ptsUs, tid};
     ++s->pendingFrames;
     ++s->statIn;
@@ -3830,9 +4179,17 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         replyStatus(c, h, 0);
         break;
     }
-    case cc("epfr"):
-        replyStatus(c, h, s && s->encoder ? settleEncoder(s) : 0);
+    case cc("epfr"): {
+        int32_t error = 0;
+        if (s && s->encoder) {
+            IOLockLock(s->lock);
+            error = s->encDeliveryError;
+            IOLockUnlock(s->lock);
+            if (!error) error = settleEncoder(s);
+        }
+        replyStatus(c, h, error);
         break;
+    }
     case cc("esav"):
         replyEncoderAvailable(c, h, s);
         break;
@@ -3856,13 +4213,28 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             IOLockUnlock(s->lock);
             IOLockWakeup(s->lock, &s->events, false);
         } else {
-            replyStatus(c, h, 0);
+            int32_t error = 0;
+            if (s && s->encoder) {
+                IOLockLock(s->lock);
+                error = s->encDeliveryError;
+                IOLockUnlock(s->lock);
+            }
+            replyStatus(c, h, error);
         }
         break;
-    case cc("einv"):
-        if (s) teardown(s);
-        replyStatus(c, h, 0);
+    case cc("einv"): {
+        int32_t error = 0;
+        if (s) {
+            teardown(s);
+            if (s->encoder) {
+                IOLockLock(s->lock);
+                error = s->encDeliveryError;
+                IOLockUnlock(s->lock);
+            }
+        }
+        replyStatus(c, h, error);
         break;
+    }
     case cc("-enc"):
         if (s) {
             teardown(s);
