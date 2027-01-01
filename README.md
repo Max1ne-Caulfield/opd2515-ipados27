@@ -9,21 +9,19 @@ align="center">
 
 [![Device](https://img.shields.io/badge/device-OPD2515%20%7C%20SM8845P-1f6feb)](.)
 [![iPadOS](https://img.shields.io/badge/iPadOS-27.0.1%20(24A446)-brightgreen)](.)
-[![Status](https://img.shields.io/badge/only%20left-rotation%20%2B%20Apple%20ID-yellow)](.)
+[![Status](https://img.shields.io/badge/status-working-brightgreen)](.)
 [![Hardware](https://img.shields.io/badge/hardware%20layer-fully%20working-brightgreen)](.)
 [![License](https://img.shields.io/badge/license-MITNC--1.0-blue)](LICENSE)
 
 Open-source **UniXNU Format-2** device repository for booting native **iPadOS 27.0.1 (`24A446`, arm64e, XNU `12377.121.6`)** on **OPPO Pad Mini (`OPD2515` / `OP6548L1`, Qualcomm Snapdragon 8 Gen 5 `SM8845P`, 12 GiB RAM / 256–512 GiB UFS 4.0)** with 100% non-destructive Android 16 dual-boot.
 
-> **Current snapshot (2026-12-30):** Hardware layer fully working — GPU, 120 Hz display, touch, multitasking gestures, lock/wake, Wi-Fi 7, Bluetooth, audio, charging, sensors. Files, icons and Control Center were fixed and verified on real device on 2026-12-30. Only auto-rotation and Apple ID sign-in remain. Everything
-> is
-> open source: kernel patches, platform drivers and build scripts are all in this repo — no black-box binaries.
+> **Current snapshot (2027-01-01):** Hardware layer fully working — GPU, 120 Hz display, touch, multitasking gestures, lock/wake, Wi-Fi 7, Bluetooth, audio, charging, sensors. Auto-rotation is now smooth on real device, with volume keys following orientation. iCloud sign-in and photo sync work, and the App Store is stable. Third-party apps now open normally, except WeChat, which is still being worked on. Everything is open source: kernel patches, platform drivers and build scripts are all in this repo — no black-box binaries.
 
 ## 中文简介
 
 这是将原生 iPadOS 27.0.1（24A446）移植到 OPPO Pad Mini（OPD2515，SM8845P）的 UniXNU Format-2 设备仓库，Android 16 双系统无损共存，不分发 Apple IPSW、预编译内核或厂商固件。
 
-> **当前快照（2026-12-30）：** 硬件层已全部打通——GPU、120Hz 显示、触控、多任务手势、锁屏唤醒、Wi-Fi 7、蓝牙、音频、充电、传感器。Files、图标、控制中心已于 2026-12-30 实机修好。只差自动旋转和 Apple ID 登录两块。全部开源：内核补丁、平台驱动、构建脚本都在仓库里，没有黑盒二进制。
+> **当前快照（2027-01-01）：** 硬件层已全部打通——GPU、120Hz 显示、触控、多任务手势、锁屏唤醒、Wi-Fi 7、蓝牙、音频、充电、传感器。自动旋转已实机确认丝滑，音量键跟随旋转方向。iCloud 已登录、照片正常同步，App Store 稳定。第三方应用除微信外均可正常打开，微信还在攻坚。全部开源：内核补丁、平台驱动、构建脚本都在仓库里，没有黑盒二进制。
 
 ## Status / 状态总览
 
@@ -39,8 +37,9 @@ Open-source **UniXNU Format-2** device repository for booting native **iPadOS 27
 | 充电 / 电池 | ✅ 已实测 | 67W 快充钩子 |
 | 音量键 / 电源键 | ✅ 已实测 | 幽灵按键已修复 |
 | 满血内存 / 中文区域 | ✅ 已实测 | ~10 GiB FullRAM，zh-Hans-CN |
-| **Apple ID 登录** | 🔄 **攻坚中** | 只差这一块和自动旋转；当前构建验证失败、未弹出双重认证，正在排查 sapd/accountsd 链路 |
-| 重力感应旋转 | 🔄 验证中 | split motion HID 已合并 |
+| **iCloud / App Store** | ✅ 已实测 | iCloud 登录、照片同步正常；App Store 稳定（2026-12-31 实机确认） |
+| 重力感应旋转 | ✅ 已实测 | 自动旋转丝滑，音量键跟随旋转（2026-12-31 实机视频确认） |
+| 第三方应用 / AppSync | 🔄 打磨中 | 除微信外均可正常打开；微信仍在攻坚（2027-01-01 实机确认） |
 | Files / 文件 | ✅ 已实测 | 2026-12-30 实机确认修好 |
 | 图标 / 控制中心 | ✅ 已实测 | 2026-12-30 实机确认修好 |
 | 相机 | ⏳ 进行中 | 内核探针已就绪，用户态待补 |
@@ -189,5 +188,5 @@ patchset)
 
 ---
 
-*Last updated: 2026-12-30 · Hardware layer fully working · Only auto-rotation and Apple ID sign-in remain*
+*Last updated: 2027-01-01 · Hardware layer fully working · Auto-rotation and iCloud sign-in verified on real device*
 
